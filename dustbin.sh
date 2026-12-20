@@ -19,7 +19,7 @@
 #  Reines POSIX-sh (busybox ash, dash, bash), keine externen Pakete nötig.
 # =============================================================================
 
-VERSION="1.0.4"
+VERSION="1.1.0"
 
 SELF="$(readlink -f "$0" 2>/dev/null || echo "$0")"
 BASE_DIR="$(cd "$(dirname "$SELF")" && pwd)"
@@ -49,6 +49,8 @@ API_INTERVAL="10"            # Sekunden zwischen API-Abfragen (0 = aus)
 REPUBLISH_INTERVAL="300"     # retained-Status regelmäßig erneut senden
 INITIAL_STATE="true"         # Status beim Start (true|false|leer = erst bei Ereignis)
 LOG_FILES="/run/shm/*.log /dev/shm/*.log /mnt/data/rockrobo/rrlog/*.log /data/rockrobo/rrlog/*.log"
+LOG_FILES_DEFAULT="$LOG_FILES"
+PRESET="auto"                # auto = bekannte Muster nutzen, wenn keine eigenen gesetzt | off
 REMOVED_REGEX=""             # Logzeile beim Entnehmen  (via "learn" ermitteln)
 INSERTED_REGEX=""            # Logzeile beim Einsetzen  (via "learn" ermitteln)
 API_MISSING_REGEX='missing_dustbin|[Dd]ustbin (is )?(missing|not installed)|[Bb]in (is )?missing|"error_code": *9[,}]'
@@ -159,6 +161,25 @@ autodetect() {
     [ -z "$DUSTBIN_TOPIC" ] && DUSTBIN_TOPIC="$BASE_TOPIC/AttachmentStateAttribute/dustbin"
     STATUS_TOPIC="$BASE_TOPIC/DustbinHelper/status"
     BACKEND="$(detect_backend)"
+    apply_preset
+}
+
+apply_preset() {
+    PRESET_ACTIVE=""
+    [ "$PRESET" = "off" ] && return 0
+    [ -n "$REMOVED_REGEX$INSERTED_REGEX" ] && return 0
+    # Roborock (S7 verifiziert): Ereignisse RE_Mcu_BinOut / RE_Mcu_BinIn in EVENTTASK_normal.log
+    for _ev in /run/shm/EVENTTASK_normal.log /dev/shm/EVENTTASK_normal.log; do
+        if [ -f "$_ev" ] || [ -d /opt/rockrobo ]; then
+            REMOVED_REGEX='RE_Mcu_BinOut'
+            INSERTED_REGEX='RE_Mcu_BinIn'
+            if [ "$LOG_FILES" = "$LOG_FILES_DEFAULT" ]; then
+                if [ -d /run/shm ]; then LOG_FILES="/run/shm/EVENTTASK_normal.log"; else LOG_FILES="/dev/shm/EVENTTASK_normal.log"; fi
+            fi
+            PRESET_ACTIVE="roborock"
+            return 0
+        fi
+    done
 }
 
 check_config() {
@@ -429,8 +450,10 @@ cmd_run() {
         log ERROR "Konfiguration unvollständig – warte 60 s und beende"
         sleep 60; exit 1
     fi
+    [ -n "$PRESET_ACTIVE" ] && log INFO "Preset '$PRESET_ACTIVE' aktiv: entnommen='$REMOVED_REGEX' eingesetzt='$INSERTED_REGEX' in $LOG_FILES"
     [ -z "$REMOVED_REGEX$INSERTED_REGEX" ] && log INFO "Keine Log-Muster gesetzt – nur API-Erkennung aktiv (für Muster: 'dustbin.sh learn')"
     rm -f "$RUN_DIR"/off/* 2>/dev/null
+    watch_logs   # Startpositionen der Logdateien sofort festhalten
     check_api
     if [ -z "$STATE" ] && [ -n "$INITIAL_STATE" ]; then
         set_state "$INITIAL_STATE" "initial"
@@ -504,7 +527,8 @@ cmd_status() {
     fi
     echo "MQTT:          $MQTT_HOST:$MQTT_PORT  Backend: $BACKEND  User: ${MQTT_USER:-<keiner>}"
     echo "Topic:         $DUSTBIN_TOPIC"
-    echo "Log-Muster:    entnommen='${REMOVED_REGEX}'  eingesetzt='${INSERTED_REGEX}'"
+    echo "Log-Muster:    entnommen='${REMOVED_REGEX}'  eingesetzt='${INSERTED_REGEX}'${PRESET_ACTIVE:+  (Preset $PRESET_ACTIVE)}"
+    echo "Log-Dateien:   $LOG_FILES"
     echo "Autostart:     $(hook_status)"
     echo "Konfiguration: $CONF"
     echo "--- letzte Logzeilen ($LOG_FILE) ---"
@@ -537,10 +561,14 @@ VALETUDO_URL="http://127.0.0.1"
 VALETUDO_USER=""          # nur falls Basic-Auth im Valetudo-Webinterface aktiv
 VALETUDO_PASS=""
 
-# Muster aus "dustbin.sh learn" hier eintragen (erweiterte Regex, grep -E):
+# Für Roborock sind die Muster eingebaut (PRESET="auto"). Eigene Muster überschreiben das Preset.
+PRESET="auto"
+# Eigene Muster aus "dustbin.sh learn" (erweiterte Regex, grep -E):
 REMOVED_REGEX=""
 INSERTED_REGEX=""
 # LOG_FILES="/run/shm/*.log /dev/shm/*.log /mnt/data/rockrobo/rrlog/*.log /data/rockrobo/rrlog/*.log"
+LOG_FILES_DEFAULT="$LOG_FILES"
+PRESET="auto"                # auto = bekannte Muster nutzen, wenn keine eigenen gesetzt | off
 
 API_INTERVAL="10"
 POLL_INTERVAL="2"
@@ -551,7 +579,7 @@ EOF
 }
 
 hook_status() {
-    for _h in /data/_root_postboot.sh /mnt/data/_root_postboot.sh /etc/rc.local; do
+    for _h in /data/_root_postboot.sh /mnt/data/_root_postboot.sh /mnt/reserve/_root.sh /etc/rc.local; do
         grep -q "$HOOK_BEGIN" "$_h" 2>/dev/null && { echo "aktiv in $_h"; return 0; }
     done
     [ -f /etc/init/dustbin-helper.conf ] && { echo "aktiv als upstart-Job /etc/init/dustbin-helper.conf"; return 0; }
@@ -578,7 +606,7 @@ cmd_install() {
     echo "Installiert nach $_target"
 
     # vorhandene Hooks entfernen (idempotent)
-    for _h in /data/_root_postboot.sh /mnt/data/_root_postboot.sh /etc/rc.local; do remove_hook_block "$_h"; done
+    for _h in /data/_root_postboot.sh /mnt/data/_root_postboot.sh /mnt/reserve/_root.sh /etc/rc.local; do remove_hook_block "$_h"; done
     rm -f /etc/init/dustbin-helper.conf 2>/dev/null
 
     _block="$HOOK_BEGIN
@@ -591,6 +619,19 @@ $HOOK_END"
             echo "Autostart: Block in $_h eingetragen"; _done=1; break
         fi
     done
+    # Roborock mit dustbuilder: rc.local (read-only) ruft /mnt/reserve/_root.sh auf
+    if [ -z "$_done" ] && [ -f /mnt/reserve/_root.sh ]; then
+        _pb="$(grep -o '/[A-Za-z0-9_./-]*_root_postboot\.sh' /mnt/reserve/_root.sh 2>/dev/null | head -n 1)"
+        if [ -n "$_pb" ] && [ -w "$(dirname "$_pb")" ]; then
+            [ -f "$_pb" ] || printf '#!/bin/sh\n' > "$_pb"
+            printf '\n%s\n' "$_block" >> "$_pb"; chmod +x "$_pb"
+            echo "Autostart: $_pb (wird von /mnt/reserve/_root.sh aufgerufen)"; _done=1
+        elif [ -w /mnt/reserve/_root.sh ]; then
+            awk -v b="$_block" 'NR==1 {print; print b; next} {print}' /mnt/reserve/_root.sh > /mnt/reserve/_root.sh.dbtmp \
+                && cat /mnt/reserve/_root.sh.dbtmp > /mnt/reserve/_root.sh && rm -f /mnt/reserve/_root.sh.dbtmp
+            echo "Autostart: Block in /mnt/reserve/_root.sh eingetragen"; _done=1
+        fi
+    fi
     if [ -z "$_done" ] && [ -d /etc/init ] && [ -w /etc/init ] && have initctl; then
         cat > /etc/init/dustbin-helper.conf <<EOF
 description "dustbin-helper (Valetudo Staubbehälter -> MQTT)"
@@ -630,7 +671,7 @@ EOF
 cmd_uninstall() {
     cmd_stop >/dev/null 2>&1
     have initctl && initctl stop dustbin-helper >/dev/null 2>&1
-    for _h in /data/_root_postboot.sh /mnt/data/_root_postboot.sh /etc/rc.local; do remove_hook_block "$_h"; done
+    for _h in /data/_root_postboot.sh /mnt/data/_root_postboot.sh /mnt/reserve/_root.sh /etc/rc.local; do remove_hook_block "$_h"; done
     rm -f /etc/init/dustbin-helper.conf
     echo "Autostart entfernt. Dateien liegen weiter in $BASE_DIR (bei Bedarf: rm -r $BASE_DIR)."
 }
@@ -802,7 +843,7 @@ cmd_report() {
         echo; echo "## Mounts"; mount 2>/dev/null | grep -E ' / | /data| /mnt/data| /tmp'
         echo; echo "## Prozesse"; { ps ax 2>/dev/null || ps; } | grep -iE 'valetudo|dustbin|player|rrlog|Appproxy|RoboController' | grep -v grep
         echo; echo "## Autostart"; hook_status
-        for _h in /data/_root_postboot.sh /mnt/data/_root_postboot.sh /etc/rc.local /etc/init/dustbin-helper.conf; do
+        for _h in /data/_root_postboot.sh /mnt/data/_root_postboot.sh /mnt/reserve/_root.sh /etc/rc.local /etc/init/dustbin-helper.conf; do
             [ -f "$_h" ] && { echo "--- $_h"; cat "$_h"; }
         done
     } > "$_rd/system.txt" 2>&1
@@ -818,7 +859,7 @@ cmd_report() {
         echo "CONF=$CONF"
         for _v in MQTT_HOST MQTT_PORT MQTT_USER MQTT_BACKEND TOPIC_PREFIX IDENTIFIER DUSTBIN_TOPIC VALETUDO_URL \
                   POLL_INTERVAL API_INTERVAL REPUBLISH_INTERVAL INITIAL_STATE LOG_FILES REMOVED_REGEX INSERTED_REGEX \
-                  API_MISSING_REGEX DEBUG; do
+                  API_MISSING_REGEX PRESET PRESET_ACTIVE DEBUG; do
             eval "echo \"$_v=\${$_v}\""
         done
         echo "MQTT_PASS=$([ -n "$MQTT_PASS" ] && echo '*** (gesetzt)' || echo '<leer>')"

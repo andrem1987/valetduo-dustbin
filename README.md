@@ -9,6 +9,8 @@ valetudo/<identifier>/DustbinHelper/status               →  Info-JSON      (re
 
 ## Wie der Status erkannt wird
 
+**Roborock S7 (verifiziert, Firmware 2022062302):** Beim Entnehmen und Einsetzen schreibt die Firmware sofort `RE_Mcu_BinOut` bzw. `RE_Mcu_BinIn` in `/run/shm/EVENTTASK_normal.log`. Diese Muster sind als Preset eingebaut (`PRESET="auto"`). Auf Roborock-Geräten funktioniert die Echtzeit-Erkennung damit ohne weitere Konfiguration. Eigene `REMOVED_REGEX`/`INSERTED_REGEX` haben Vorrang. Die Valetudo-API meldet beim S7 in der Station übrigens **keinen** Fehler, wenn der Behälter fehlt.
+
 1. **Valetudo-API** (sofort aktiv): Meldet der Roboter den Fehler „Behälter fehlt“ (Roborock-Fehlercode 9), sendet das Script `false`. Verschwindet der Fehler wieder, sendet es `true`. Ob der Fehler schon beim Entnehmen in der Station kommt oder erst beim nächsten Start, hängt vom Modell und von der Firmware ab.
 2. **Logdateien der Original-Firmware** (nach dem Lernmodus): Beim Entnehmen und Einsetzen schreibt die Firmware oft eine Logzeile, zum Beispiel für die Sprachansage. `dustbin.sh learn` findet diese Zeilen. Wenn du sie als Regex einträgst, wird der Status in Echtzeit erkannt.
 
@@ -43,7 +45,8 @@ Broker-Host, Topic-Präfix, Identifier und die MQTT-Zugangsdaten liest das Scrip
 
 | Mechanismus | typisch für |
 |---|---|
-| Block in `/data/_root_postboot.sh` bzw. `/mnt/data/_root_postboot.sh` | S7 (und S5, falls die Datei vorhanden ist) |
+| Block in `/data/_root_postboot.sh` bzw. `/mnt/data/_root_postboot.sh` | falls vorhanden |
+| `/mnt/data/_root_postboot.sh` anlegen bzw. Block in `/mnt/reserve/_root.sh` | Roborock mit dustbuilder-Image (z. B. S7): Root-FS read-only, `rc.local` ruft `/mnt/reserve/_root.sh` auf |
 | upstart-Job `/etc/init/dustbin-helper.conf` | S5 (Ubuntu-basiert) |
 | Block in `/etc/rc.local` | Fallback |
 
