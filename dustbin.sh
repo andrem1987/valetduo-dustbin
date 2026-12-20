@@ -19,7 +19,7 @@
 #  Reines POSIX-sh (busybox ash, dash, bash), keine externen Pakete nötig.
 # =============================================================================
 
-VERSION="1.0.1"
+VERSION="1.0.2"
 
 SELF="$(readlink -f "$0" 2>/dev/null || echo "$0")"
 BASE_DIR="$(cd "$(dirname "$SELF")" && pwd)"
@@ -142,6 +142,16 @@ autodetect() {
         [ -z "$IDENTIFIER" ]   && IDENTIFIER="$(json_str identifier "$_vc")"
         [ -z "$TOPIC_PREFIX" ] && TOPIC_PREFIX="$(json_str topicPrefix "$_vc")"
         [ -z "$MQTT_HOST" ]    && MQTT_HOST="$(json_str host "$_vc")"
+        # MQTT-Zugangsdaten aus dem "credentials"-Block der Valetudo-Config
+        if [ -z "$MQTT_USER" ]; then
+            grep -A4 '"credentials"' "$_vc" 2>/dev/null > "$RUN_DIR/cred.tmp"
+            if grep -q '"enabled"[[:space:]]*:[[:space:]]*true' "$RUN_DIR/cred.tmp"; then
+                MQTT_USER="$(json_str username "$RUN_DIR/cred.tmp")"
+                [ -z "$MQTT_PASS" ] && MQTT_PASS="$(json_str password "$RUN_DIR/cred.tmp")"
+                MQTT_CRED_SOURCE="Valetudo-Config"
+            fi
+            rm -f "$RUN_DIR/cred.tmp"
+        fi
     fi
     [ -z "$TOPIC_PREFIX" ] && TOPIC_PREFIX="valetudo"
     [ -z "$MQTT_CLIENT_ID" ] && MQTT_CLIENT_ID="dustbin-helper-${IDENTIFIER:-robot}"
@@ -610,7 +620,7 @@ cmd_test_mqtt() {
     FOREGROUND=1; DEBUG=1
     autodetect
     echo "Broker:   $MQTT_HOST:$MQTT_PORT"
-    echo "User:     ${MQTT_USER:-<keiner>}"
+    echo "User:     ${MQTT_USER:-<keiner>}${MQTT_CRED_SOURCE:+  (aus $MQTT_CRED_SOURCE)}  Passwort: $([ -n "$MQTT_PASS" ] && echo gesetzt || echo leer)"
     echo "Client:   $MQTT_CLIENT_ID"
     echo "Topic:    $BASE_TOPIC/DustbinHelper/test"
     echo "Backends: $(available_backends)  (bevorzugt: $BACKEND)"

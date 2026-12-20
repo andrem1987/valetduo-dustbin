@@ -35,7 +35,7 @@ vi /data/dustbin-helper/dustbin.conf    # MQTT_USER / MQTT_PASS eintragen
 /data/dustbin-helper/dustbin.sh start
 ```
 
-Broker-Host, Topic-Präfix und Identifier liest das Script automatisch aus `valetudo_config.json`. Wenn das nicht klappt, trägst du sie in `dustbin.conf` ein. TLS wird nicht unterstützt, nutze also den unverschlüsselten Port, meist 1883.
+Broker-Host, Topic-Präfix, Identifier und die MQTT-Zugangsdaten liest das Script automatisch aus `valetudo_config.json`. Wenn das nicht klappt, trägst du sie in `dustbin.conf` ein. TLS wird nicht unterstützt, nutze also den unverschlüsselten Port, meist 1883.
 
 ### Persistenz / Autostart
 
