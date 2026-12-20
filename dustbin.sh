@@ -19,7 +19,7 @@
 #  Reines POSIX-sh (busybox ash, dash, bash), keine externen Pakete nötig.
 # =============================================================================
 
-VERSION="1.0.2"
+VERSION="1.0.3"
 
 SELF="$(readlink -f "$0" 2>/dev/null || echo "$0")"
 BASE_DIR="$(cd "$(dirname "$SELF")" && pwd)"
@@ -203,6 +203,29 @@ mqtt_build() {  # mqtt_build <topic> <payload>  → CONNECT + PUBLISH(retain) + 
     _byte 224; _byte 0
 }
 
+hex_dump() {  # hex_dump <datei> <anzahl bytes>  – ohne zwingend od zu brauchen
+    if have od; then
+        dd if="$1" bs="$2" count=1 2>/dev/null | od -An -tx1 | tr -s ' \n' ' ' | sed 's/^ //;s/ $//'
+    elif have hexdump; then
+        dd if="$1" bs="$2" count=1 2>/dev/null | hexdump -v -e '1/1 "%02x "' | sed 's/ $//'
+    else
+        # Steuerzeichen 0x00-0x05 als a-f sichtbar machen, Rest als Zeichen
+        dd if="$1" bs="$2" count=1 2>/dev/null | tr '\000\001\002\003\004\005' 'abcdef' | tr -cd '[:print:]'
+        printf ' (ohne od: a=00 b=01 c=02 ...)'
+    fi
+}
+
+parse_connack() {  # gibt 0-5 oder "none" aus; benötigt nur dd + tr
+    # CONNACK = 0x20 0x02 0x00 <rc>  → nach tr: " ca<rc als a-f>"
+    _cs="$(dd if="$1" bs=4 count=1 2>/dev/null | tr '\000\001\002\003\004\005' 'abcdef')"
+    case "$_cs" in
+        " ca"a) echo 0 ;; " ca"b) echo 1 ;; " ca"c) echo 2 ;;
+        " ca"d) echo 3 ;; " ca"e) echo 4 ;; " ca"f) echo 5 ;;
+        "") echo none ;;
+        *) echo "unerwartet" ;;
+    esac
+}
+
 connack_text() {
     case "$1" in
         0) echo "OK" ;;
@@ -212,6 +235,7 @@ connack_text() {
         4) echo "Benutzername/Passwort falsch" ;;
         5) echo "nicht autorisiert" ;;
         none) echo "keine Antwort (Host/Port falsch, Firewall oder TLS-Port?)" ;;
+        unerwartet) echo "unerwartete Antwort vom Broker (kein MQTT 3.1.1?)" ;;
         *) echo "unbekannt ($1)" ;;
     esac
 }
@@ -281,12 +305,8 @@ _mqtt_publish_via() {  # _mqtt_publish_via <backend> <topic> <payload>   (retain
             mqtt_build "$_topic" "$_payload" > "$RUN_DIR/pkt.bin"
             : > "$RUN_DIR/resp.bin"
             if [ "$_be" = "nc" ]; then run_with_timeout 8 _send_nc; else run_with_timeout 8 _send_bash; fi
-            _hex="$(od -An -tx1 -N4 "$RUN_DIR/resp.bin" 2>/dev/null | tr -s ' \n' ' ' | sed 's/^ //;s/ $//')"
-            log DEBUG "CONNACK roh: '${_hex}'"
-            case "$_hex" in
-                "20 02 "??" "*) LAST_CONNACK=$(( 0x${_hex##* } )) ;;
-                *) LAST_CONNACK="none" ;;
-            esac
+            LAST_CONNACK="$(parse_connack "$RUN_DIR/resp.bin")"
+            log DEBUG "CONNACK roh: '$(hex_dump "$RUN_DIR/resp.bin" 4)' -> $LAST_CONNACK"
             if [ "$LAST_CONNACK" = "0" ]; then return 0; fi
             log WARN "MQTT-Publish via $_be fehlgeschlagen: $(connack_text "$LAST_CONNACK")"
             return 1
@@ -623,7 +643,7 @@ cmd_test_mqtt() {
     echo "User:     ${MQTT_USER:-<keiner>}${MQTT_CRED_SOURCE:+  (aus $MQTT_CRED_SOURCE)}  Passwort: $([ -n "$MQTT_PASS" ] && echo gesetzt || echo leer)"
     echo "Client:   $MQTT_CLIENT_ID"
     echo "Topic:    $BASE_TOPIC/DustbinHelper/test"
-    echo "Backends: $(available_backends)  (bevorzugt: $BACKEND)"
+    echo "Backends: $(available_backends)  (MQTT_BACKEND=$MQTT_BACKEND, gewählt: $BACKEND)"
     _ncb="$(find_nc)" && echo "nc:       $_ncb – $($_ncb -h </dev/null 2>&1 | head -n 1)"
     check_config || { echo "=> Konfiguration unvollständig"; return 1; }
     _any=1
@@ -633,7 +653,7 @@ cmd_test_mqtt() {
             echo "=> OK via $_tb"; _any=0
         else
             echo "=> FEHLER via $_tb: $(connack_text "$LAST_CONNACK")"
-            [ -s "$RUN_DIR/resp.bin" ] && { printf 'Antwort roh: '; od -An -tx1 -N16 "$RUN_DIR/resp.bin"; }
+            [ -s "$RUN_DIR/resp.bin" ] && echo "Antwort roh: $(hex_dump "$RUN_DIR/resp.bin" 16)"
         fi
     done
     echo
@@ -738,7 +758,7 @@ cmd_report() {
         done
     } > "$_rd/system.txt" 2>&1
     {
-        for _t in sh bash busybox nc curl wget mosquitto_pub stat find tail head od awk sed tar gzip initctl timeout; do
+        for _t in sh bash busybox nc curl wget mosquitto_pub stat find tail head dd tr od hexdump awk sed tar gzip initctl timeout; do
             printf '%-14s %s\n' "$_t" "$(command -v "$_t" 2>/dev/null || echo '-')"
         done
         echo; echo "busybox-Applets:"; busybox --list 2>/dev/null | tr '\n' ' '; echo
