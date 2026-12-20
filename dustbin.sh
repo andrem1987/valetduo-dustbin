@@ -19,7 +19,7 @@
 #  Reines POSIX-sh (busybox ash, dash, bash), keine externen Pakete nötig.
 # =============================================================================
 
-VERSION="1.0.3"
+VERSION="1.0.4"
 
 SELF="$(readlink -f "$0" 2>/dev/null || echo "$0")"
 BASE_DIR="$(cd "$(dirname "$SELF")" && pwd)"
@@ -675,62 +675,111 @@ cmd_publish() {
     publish_now && echo "Gesendet: $DUSTBIN_TOPIC = $1"
 }
 
-learn_dirs="/run/shm /dev/shm /tmp /var/log /mnt/data/rockrobo /data/rockrobo /mnt/data /data /mnt/reserve"
+LEARN_DIRS="${LEARN_DIRS:-/run/shm /dev/shm /tmp /var/log /mnt/data/rockrobo /data/rockrobo /mnt/data /data}"
+learn_dirs="$LEARN_DIRS"
 
-learn_snapshot() {  # learn_snapshot <ziel>  → "größe pfad" pro Zeile
-    find $learn_dirs -maxdepth 3 -type f 2>/dev/null \
-        | grep -v -e "^$RUN_DIR" -e "^$BASE_DIR" -e '/proc/' -e '\.db$' -e 'valetudo$' \
-        | sort -u | while read -r _f; do
-            echo "$(file_size "$_f") $_f"
-        done > "$1"
+# Dateigrößen aller Kandidaten in einem Rutsch (xargs + ls statt ein Prozess pro Datei)
+learn_sizes() {  # learn_sizes <liste> <ziel>  → "größe pfad"
+    xargs ls -ln < "$1" 2>/dev/null \
+        | awk '{s=$5; for(i=1;i<=8;i++) $i=""; sub(/^ +/, ""); print s" "$0}' > "$2"
 }
 
-learn_diff() {  # learn_diff <snapshot> <zielordner>
-    mkdir -p "$2"
-    : > "$2/geaenderte_dateien.txt"
-    while read -r _old _f; do
-        [ -f "$_f" ] || continue
-        _new="$(file_size "$_f")"
-        [ "$_new" = "$_old" ] && continue
-        echo "$_old -> $_new  $_f" >> "$2/geaenderte_dateien.txt"
+learn_prepare() {  # Kandidatenliste + erster Snapshot
+    find $learn_dirs -maxdepth 3 -type f 2>/dev/null \
+        | grep -v -e "^$RUN_DIR" -e "^$BASE_DIR" -e '\.db$' -e '/valetudo$' -e '\.bin$' -e '\.tar' -e '\.gz$' \
+        | sort -u > "$1/files.list"
+    learn_sizes "$1/files.list" "$1/snap0"
+}
+
+learn_status_line() {  # kurze Valetudo-Statuszeile
+    _lj="$(http_get /api/v2/robot/state/attributes 2>/dev/null)"
+    [ -z "$_lj" ] && { echo "Valetudo-API: nicht erreichbar"; return; }
+    _lv="$(printf '%s' "$_lj" | tr '{' '\n' | grep -A2 StatusStateAttribute | grep -o '"value":"[^"]*"' | head -n 1)"
+    _lm="$(printf '%s' "$_lj" | grep -o '"message":"[^"]*"' | head -n 1)"
+    echo "Valetudo-Status: ${_lv:-?} ${_lm}"
+}
+
+learn_step() {  # learn_step <alter snapshot> <neuer snapshot> <phasenordner>
+    _t0="$(now)"
+    mkdir -p "$3"
+    learn_sizes "$_ld/files.list" "$2"
+    awk 'NR==FNR { old[$2]=$1; next } ($2 in old) && $1 != old[$2] { print old[$2], $1, $2 }' "$1" "$2" \
+        > "$3/geaenderte_dateien.txt"
+    while read -r _old _new _f; do
         if [ "$_new" -gt "$_old" ] 2>/dev/null; then
             _name="$(echo "$_f" | tr '/' '_')"
-            tail -c +$(( _old + 1 )) "$_f" 2>/dev/null | head -c 204800 2>/dev/null > "$2/$_name.txt" \
-                || tail -c +$(( _old + 1 )) "$_f" > "$2/$_name.txt"
+            tail -c +$(( _old + 1 )) "$_f" 2>/dev/null | tail -n 500 > "$3/$_name.txt"
         fi
-    done < "$1"
-    dmesg 2>/dev/null | tail -n 50 > "$2/dmesg_tail.txt"
-    http_get /api/v2/robot/state/attributes > "$2/valetudo_attributes.json" 2>/dev/null
+    done < "$3/geaenderte_dateien.txt"
+    cat "$3"/_*.txt 2>/dev/null > "$3/alle_neuen_zeilen.txt"
+    http_get /api/v2/robot/state/attributes > "$3/valetudo_attributes.json" 2>/dev/null
+    dmesg 2>/dev/null | tail -n 30 > "$3/dmesg_tail.txt"
+    _nf="$(wc -l < "$3/geaenderte_dateien.txt" | tr -d ' ')"
+    _nl="$(wc -l < "$3/alle_neuen_zeilen.txt" | tr -d ' ')"
+    echo "      -> $_nf Datei(en) geändert, $_nl neue Zeile(n)  ($(( $(now) - _t0 )) s)"
+    sed 's/^/         /' "$3/geaenderte_dateien.txt" | head -n 10
+}
+
+learn_show_candidates() {  # neue Zeilen ohne Grundrauschen anzeigen
+    _cand="$1/kandidaten.txt"
+    # Zahlen/Zeitstempel neutralisieren, damit Rauschzeilen auch mit anderer Uhrzeit wegfallen
+    awk 'NR==FNR { n=$0; gsub(/[0-9]+/, "#", n); seen[n]=1; next }
+         { n=$0; gsub(/[0-9]+/, "#", n); if (!(n in seen)) print }' \
+        "$_ld/1_ruhe/alle_neuen_zeilen.txt" "$1/alle_neuen_zeilen.txt" > "$_cand"
+    _nc="$(wc -l < "$_cand" | tr -d ' ')"
+    echo "      -> $_nc Zeile(n), die nicht im Grundrauschen vorkommen:"
+    if [ "$_nc" -gt 0 ]; then
+        if grep -qiE 'bin|dust|box|err|warn|sound|voice|play' "$_cand"; then
+            grep -iE 'bin|dust|box|err|warn|sound|voice|play' "$_cand" | tail -n 15 | sed 's/^/         * /'
+        else
+            tail -n 10 "$_cand" | sed 's/^/         - /'
+        fi
+        echo "         (alle Kandidaten: $_cand)"
+    else
+        echo "         keine – evtl. schreibt die Firmware hierfür nichts in Dateien"
+    fi
+    echo "      $(learn_status_line)"
 }
 
 cmd_learn() {
     _ld="$RUN_DIR/learn-$(date +%Y%m%d-%H%M%S)"
     mkdir -p "$_ld"
-    echo "=== Lernmodus ==="
-    echo "Der Roboter sollte in der Ladestation stehen. Ablauf: 20 s Ruhe-Messung,"
-    echo "dann Behälter entnehmen, dann wieder einsetzen."
+    echo "=== Lernmodus ($VERSION) ==="
+    echo "Roboter in die Ladestation stellen. Nicht abbrechen, jeder Schritt meldet sich."
+    echo "Ergebnisse: $_ld"
     echo
-    echo "[1/3] Ruhe-Messung: bitte 20 Sekunden NICHTS am Roboter machen ..."
-    learn_snapshot "$_ld/snap0"; sleep 20; learn_diff "$_ld/snap0" "$_ld/1_ruhe"
 
-    printf "\n[2/3] Jetzt den Staubbehälter ENTNEHMEN, ca. 5 s warten, dann Enter drücken: "
-    learn_snapshot "$_ld/snap1"; read -r _x; sleep 2; learn_diff "$_ld/snap1" "$_ld/2_entnommen"
-
-    printf "\n[3/3] Jetzt den Staubbehälter wieder EINSETZEN, ca. 5 s warten, dann Enter drücken: "
-    learn_snapshot "$_ld/snap2"; read -r _x; sleep 2; learn_diff "$_ld/snap2" "$_ld/3_eingesetzt"
-
+    echo "[1/4] Erfasse Dateien in: $learn_dirs"
+    _t0="$(now)"
+    learn_prepare "$_ld"
+    echo "      -> $(wc -l < "$_ld/files.list" | tr -d ' ') Dateien in $(( $(now) - _t0 )) s erfasst"
+    echo "      $(learn_status_line)"
     echo
-    echo "=== Ergebnis ==="
-    cat "$_ld/1_ruhe"/_*.txt 2>/dev/null > "$_ld/ruhe_alle_zeilen.txt"
-    for _ph in 2_entnommen 3_eingesetzt; do
-        echo "--- $_ph: geänderte Dateien ---"
-        cat "$_ld/$_ph/geaenderte_dateien.txt"
-        echo "--- $_ph: neue Zeilen mit bin/dust/box/err (ohne Ruhe-Rauschen) ---"
-        cat "$_ld/$_ph"/_*.txt 2>/dev/null | grep -iE 'bin|dust|box|err' \
-            | grep -vxF -f "$_ld/ruhe_alle_zeilen.txt" 2>/dev/null | tail -n 20
-    done
+
+    echo "[2/4] Ruhe-Messung: 20 s NICHTS am Roboter machen"
+    printf "      "
+    for _i in 20 15 10 5; do printf "%s.. " "$_i"; sleep 5; done
+    echo "fertig, werte aus ..."
+    learn_step "$_ld/snap0" "$_ld/snap1" "$_ld/1_ruhe"
     echo
-    echo "Daten liegen in $_ld"
+
+    echo "[3/4] BEREIT: Staubbehälter jetzt ENTNEHMEN."
+    printf "      Ca. 5 s warten (Ansage abwarten), dann Enter drücken: "
+    read -r _x
+    echo "      werte aus ..."
+    learn_step "$_ld/snap1" "$_ld/snap2" "$_ld/2_entnommen"
+    learn_show_candidates "$_ld/2_entnommen"
+    echo
+
+    echo "[4/4] BEREIT: Staubbehälter jetzt wieder EINSETZEN."
+    printf "      Ca. 5 s warten, dann Enter drücken: "
+    read -r _x
+    echo "      werte aus ..."
+    learn_step "$_ld/snap2" "$_ld/snap3" "$_ld/3_eingesetzt"
+    learn_show_candidates "$_ld/3_eingesetzt"
+    echo
+
+    echo "=== Fertig ==="
     echo "Bitte jetzt 'dustbin.sh report' ausführen und mir die Datei schicken."
 }
 

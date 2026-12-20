@@ -70,6 +70,8 @@ REMOVED_REGEX="dustbin_out"     # Beispiel – echte Werte aus learn übernehmen
 INSERTED_REGEX="dustbin_in"
 ```
 
+Welche Ordner durchsucht werden, legt `LEARN_DIRS` in der Config fest. Jeder Schritt zeigt an, wie viele Dateien sich geändert haben, welche neuen Zeilen nicht schon in der Ruhe-Messung vorkamen und welchen Status Valetudo gerade meldet.
+
 Anschließend `dustbin.sh restart`. Bei unklarem Ergebnis: `report` erstellen und mir schicken.
 
 ## Debugging
