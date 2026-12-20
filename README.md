@@ -79,7 +79,11 @@ Anschließend `dustbin.sh restart`. Bei unklarem Ergebnis: `report` erstellen un
 
 ### S5 und andere ältere Firmwares
 
-Beim S5 (Firmware 2020112701) taucht beim Entnehmen und Einsetzen in keiner Logdatei eine eindeutige Zeile auf, nur der Start der Tonausgabe im Kernel-Log. `dustbin.sh probe` sucht deshalb nach anderen Signalen: welche Sounddatei die Firmware öffnet (`bin_out`/`bin_in`), Schalter unter `/sys/class/switch`, GPIOs und Interrupts. Außerdem sammelt es die rrlog-Konfiguration.
+**Roborock S5 (verifiziert, Firmware 2020112701):** Diese Firmware schreibt nichts Verwertbares ins Log (`LOG_LEVEL=3` in `rrlog.conf`). Beim Entnehmen und Einsetzen öffnet `RoboController` aber kurz die Ansage `/mnt/data/rockrobo/sounds/bin_out.wav` bzw. `bin_in.wav`. Das Script prüft dafür mehrmals pro Sekunde `/proc/<pid>/fd` (`SOUND_WATCH`, im Roborock-Preset automatisch aktiv). Busybox-`sleep` kann keine Sekundenbruchteile, deshalb wartet das Script zwischen den Prüfungen über `bash`.
+
+Einschränkung: Wenn die Sprachausgabe stumm geschaltet ist, wird die Datei möglicherweise nicht geöffnet. Das ist nicht getestet.
+
+Für andere Geräte sucht `dustbin.sh probe` nach solchen Signalen: geöffnete Sounddateien, `/sys/class/switch`, GPIOs und Interrupts. Außerdem sammelt es die rrlog-Konfiguration.
 
 ## Debugging
 

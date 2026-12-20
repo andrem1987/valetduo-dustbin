@@ -19,7 +19,7 @@
 #  Reines POSIX-sh (busybox ash, dash, bash), keine externen Pakete nötig.
 # =============================================================================
 
-VERSION="1.1.1"
+VERSION="1.2.0"
 
 SELF="$(readlink -f "$0" 2>/dev/null || echo "$0")"
 BASE_DIR="$(cd "$(dirname "$SELF")" && pwd)"
@@ -51,6 +51,11 @@ INITIAL_STATE="true"         # Status beim Start (true|false|leer = erst bei Ere
 LOG_FILES="/run/shm/*.log /dev/shm/*.log /mnt/data/rockrobo/rrlog/*.log /data/rockrobo/rrlog/*.log"
 LOG_FILES_DEFAULT="$LOG_FILES"
 PRESET="auto"                # auto = bekannte Muster nutzen, wenn keine eigenen gesetzt | off
+SOUND_WATCH="auto"           # auto (per Preset) | on | off – geöffnete Ansage-Dateien beobachten
+SOUND_PROCESS="RoboController"
+SOUND_REMOVED_REGEX='/bin_out\.(wav|ogg)'
+SOUND_INSERTED_REGEX='/bin_in\.(wav|ogg)'
+SOUND_POLL="0.3"             # Sekunden (Bruchteile via sleep oder bash, sonst 1 s)
 REMOVED_REGEX=""             # Logzeile beim Entnehmen  (via "learn" ermitteln)
 INSERTED_REGEX=""            # Logzeile beim Einsetzen  (via "learn" ermitteln)
 API_MISSING_REGEX='missing_dustbin|[Dd]ustbin (is )?(missing|not installed)|[Bb]in (is )?missing|"error_code": *9[,}]'
@@ -167,19 +172,19 @@ autodetect() {
 apply_preset() {
     PRESET_ACTIVE=""
     [ "$PRESET" = "off" ] && return 0
-    [ -n "$REMOVED_REGEX$INSERTED_REGEX" ] && return 0
-    # Roborock (S7 verifiziert): Ereignisse RE_Mcu_BinOut / RE_Mcu_BinIn in EVENTTASK_normal.log
-    for _ev in /run/shm/EVENTTASK_normal.log /dev/shm/EVENTTASK_normal.log; do
-        if [ -f "$_ev" ] || [ -d /opt/rockrobo ]; then
-            REMOVED_REGEX='RE_Mcu_BinOut'
-            INSERTED_REGEX='RE_Mcu_BinIn'
-            if [ "$LOG_FILES" = "$LOG_FILES_DEFAULT" ]; then
-                if [ -d /run/shm ]; then LOG_FILES="/run/shm/EVENTTASK_normal.log"; else LOG_FILES="/dev/shm/EVENTTASK_normal.log"; fi
-            fi
-            PRESET_ACTIVE="roborock"
-            return 0
+    [ -d /opt/rockrobo ] || [ -f /run/shm/EVENTTASK_normal.log ] || [ -f /dev/shm/EVENTTASK_normal.log ] || return 0
+    PRESET_ACTIVE="roborock"
+    # 1) Neuere Firmware (S7 verifiziert): RE_Mcu_BinOut / RE_Mcu_BinIn in EVENTTASK_normal.log
+    if [ -z "$REMOVED_REGEX$INSERTED_REGEX" ]; then
+        REMOVED_REGEX='RE_Mcu_BinOut'
+        INSERTED_REGEX='RE_Mcu_BinIn'
+        if [ "$LOG_FILES" = "$LOG_FILES_DEFAULT" ]; then
+            if [ -d /run/shm ]; then LOG_FILES="/run/shm/EVENTTASK_normal.log"; else LOG_FILES="/dev/shm/EVENTTASK_normal.log"; fi
         fi
-    done
+    fi
+    # 2) Ältere Firmware (S5 verifiziert): RoboController öffnet bin_out.wav / bin_in.wav
+    [ "$SOUND_WATCH" = "auto" ] && SOUND_WATCH="on"
+    return 0
 }
 
 check_config() {
@@ -443,6 +448,61 @@ check_api() {
     fi
 }
 
+# ------------------------------------------------------ Ansage-Erkennung --
+SOUND_PID=""
+SOUND_NEXT_SEARCH="0"
+
+sound_find_pid() {
+    for _pp in /proc/[0-9]*; do
+        _cl="$(tr '\000' ' ' < "$_pp/cmdline" 2>/dev/null)"
+        case "$_cl" in
+            *dustbin.sh*) ;;
+            *"$SOUND_PROCESS"*) echo "${_pp#/proc/}"; return 0 ;;
+        esac
+    done
+    return 1
+}
+
+watch_sound() {
+    [ "$SOUND_WATCH" = "on" ] || return 0
+    if [ -z "$SOUND_PID" ] || [ ! -d "/proc/$SOUND_PID" ]; then
+        [ "$(now)" -lt "$SOUND_NEXT_SEARCH" ] && return 0
+        SOUND_PID="$(sound_find_pid)"
+        if [ -z "$SOUND_PID" ]; then
+            SOUND_NEXT_SEARCH=$(( $(now) + 30 ))
+            log DEBUG "Prozess $SOUND_PROCESS nicht gefunden – neuer Versuch in 30 s"
+            return 0
+        fi
+        log INFO "Beobachte Ansagen von $SOUND_PROCESS (PID $SOUND_PID)"
+    fi
+    _snd="$(ls -l "/proc/$SOUND_PID/fd" 2>/dev/null | grep -E "$SOUND_REMOVED_REGEX|$SOUND_INSERTED_REGEX")"
+    [ -z "$_snd" ] && return 0
+    log DEBUG "Ansage erkannt: ${_snd##*-> }"
+    if printf '%s' "$_snd" | grep -Eq "$SOUND_INSERTED_REGEX"; then
+        set_state true "sound:${_snd##*/}"
+    else
+        set_state false "sound:${_snd##*/}"
+    fi
+}
+
+init_short_sleep() {
+    SHORT_SLEEP_MODE="sleep1"
+    if sleep 0.01 2>/dev/null; then
+        SHORT_SLEEP_MODE="sleep"
+    elif have bash; then
+        rm -f "$RUN_DIR/sleep.fifo"; mkfifo "$RUN_DIR/sleep.fifo" 2>/dev/null && SHORT_SLEEP_MODE="bash"
+    fi
+    log DEBUG "Kurzer Schlaf über: $SHORT_SLEEP_MODE"
+}
+
+short_sleep() {
+    case "$SHORT_SLEEP_MODE" in
+        sleep) sleep "$SOUND_POLL" ;;
+        bash)  bash -c 'read -r -t "$1" _ <> "$0"' "$RUN_DIR/sleep.fifo" "$SOUND_POLL" 2>/dev/null ;;
+        *)     sleep 1 ;;
+    esac
+}
+
 cmd_run() {
     autodetect
     log INFO "dustbin-helper $VERSION startet (PID $$, Backend $BACKEND, Topic $DUSTBIN_TOPIC)"
@@ -451,6 +511,7 @@ cmd_run() {
         sleep 60; exit 1
     fi
     [ -n "$PRESET_ACTIVE" ] && log INFO "Preset '$PRESET_ACTIVE' aktiv: entnommen='$REMOVED_REGEX' eingesetzt='$INSERTED_REGEX' in $LOG_FILES"
+    [ "$SOUND_WATCH" = "on" ] && log INFO "Ansage-Erkennung aktiv: $SOUND_PROCESS öffnet '$SOUND_REMOVED_REGEX' / '$SOUND_INSERTED_REGEX'"
     [ -z "$REMOVED_REGEX$INSERTED_REGEX" ] && log INFO "Keine Log-Muster gesetzt – nur API-Erkennung aktiv (für Muster: 'dustbin.sh learn')"
     rm -f "$RUN_DIR"/off/* 2>/dev/null
     watch_logs   # Startpositionen der Logdateien sofort festhalten
@@ -458,10 +519,14 @@ cmd_run() {
     if [ -z "$STATE" ] && [ -n "$INITIAL_STATE" ]; then
         set_state "$INITIAL_STATE" "initial"
     fi
-    _last_api="$(now)"; _loop=0
+    [ "$SOUND_WATCH" = "on" ] && { init_short_sleep; watch_sound; }
+    _last_api="$(now)"; _last_logs=0; _loop=0
     while :; do
-        watch_logs
         _ts="$(now)"
+        watch_sound
+        if [ $(( _ts - _last_logs )) -ge "$POLL_INTERVAL" ]; then
+            watch_logs; _last_logs="$_ts"
+        fi
         if [ $(( _ts - _last_api )) -ge "$API_INTERVAL" ] && [ "$API_INTERVAL" != "0" ]; then
             check_api; _last_api="$_ts"
         fi
@@ -470,8 +535,8 @@ cmd_run() {
             publish_now
         fi
         _loop=$(( _loop + 1 ))
-        [ $(( _loop % 100 )) -eq 0 ] && rotate_log
-        sleep "$POLL_INTERVAL"
+        [ $(( _loop % 500 )) -eq 0 ] && rotate_log
+        if [ "$SOUND_WATCH" = "on" ]; then short_sleep; else sleep "$POLL_INTERVAL"; fi
     done
 }
 
@@ -529,6 +594,7 @@ cmd_status() {
     echo "Topic:         $DUSTBIN_TOPIC"
     echo "Log-Muster:    entnommen='${REMOVED_REGEX}'  eingesetzt='${INSERTED_REGEX}'${PRESET_ACTIVE:+  (Preset $PRESET_ACTIVE)}"
     echo "Log-Dateien:   $LOG_FILES"
+    echo "Ansagen:       $SOUND_WATCH  ($SOUND_PROCESS: '$SOUND_REMOVED_REGEX' / '$SOUND_INSERTED_REGEX')"
     echo "Autostart:     $(hook_status)"
     echo "Konfiguration: $CONF"
     echo "--- letzte Logzeilen ($LOG_FILE) ---"
@@ -569,6 +635,11 @@ INSERTED_REGEX=""
 # LOG_FILES="/run/shm/*.log /dev/shm/*.log /mnt/data/rockrobo/rrlog/*.log /data/rockrobo/rrlog/*.log"
 LOG_FILES_DEFAULT="$LOG_FILES"
 PRESET="auto"                # auto = bekannte Muster nutzen, wenn keine eigenen gesetzt | off
+SOUND_WATCH="auto"           # auto (per Preset) | on | off – geöffnete Ansage-Dateien beobachten
+SOUND_PROCESS="RoboController"
+SOUND_REMOVED_REGEX='/bin_out\.(wav|ogg)'
+SOUND_INSERTED_REGEX='/bin_in\.(wav|ogg)'
+SOUND_POLL="0.3"             # Sekunden (Bruchteile via sleep oder bash, sonst 1 s)
 
 API_INTERVAL="10"
 POLL_INTERVAL="2"
@@ -956,7 +1027,7 @@ cmd_report() {
         echo "CONF=$CONF"
         for _v in MQTT_HOST MQTT_PORT MQTT_USER MQTT_BACKEND TOPIC_PREFIX IDENTIFIER DUSTBIN_TOPIC VALETUDO_URL \
                   POLL_INTERVAL API_INTERVAL REPUBLISH_INTERVAL INITIAL_STATE LOG_FILES REMOVED_REGEX INSERTED_REGEX \
-                  API_MISSING_REGEX PRESET PRESET_ACTIVE DEBUG; do
+                  API_MISSING_REGEX PRESET PRESET_ACTIVE SOUND_WATCH SOUND_PROCESS SOUND_REMOVED_REGEX SOUND_INSERTED_REGEX SOUND_POLL DEBUG; do
             eval "echo \"$_v=\${$_v}\""
         done
         echo "MQTT_PASS=$([ -n "$MQTT_PASS" ] && echo '*** (gesetzt)' || echo '<leer>')"
