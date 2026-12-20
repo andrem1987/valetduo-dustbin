@@ -19,7 +19,7 @@
 #  Reines POSIX-sh (busybox ash, dash, bash), keine externen Pakete nötig.
 # =============================================================================
 
-VERSION="1.4.0"
+VERSION="1.4.1"
 
 # Echten Pfad ermitteln – auch wenn über einen Symlink im PATH aufgerufen
 SELF="$(readlink -f "$0" 2>/dev/null)"
@@ -638,6 +638,7 @@ cmd_supervise() {
 }
 
 cmd_start() {
+    ensure_profile_overlay "$BASE_DIR" >/dev/null 2>&1
     if is_running; then echo "Läuft bereits (PID $(cat "$PID_FILE"))"; return 0; fi
     nohup "$SELF" supervise >/dev/null 2>&1 &
     sleep 1
@@ -853,12 +854,47 @@ install_path() {  # install_path <zielordner>
         echo "           Wirksam ab der nächsten SSH-Anmeldung oder sofort mit:  export PATH=\"\$PATH:$1\""
         return 0
     fi
+    # 3) Auch $HOME read-only (S7): /etc/profile beim Booten per Bind-Mount durch eine Kopie mit PATH-Zeile überlagern
+    if [ -f /etc/profile ] && have mount; then
+        touch "$1/.path_overlay"
+        if ensure_profile_overlay "$1"; then
+            echo "Befehl:    dustbin.sh  (/etc/profile per Bind-Mount überlagert, wird bei jedem Start erneuert)"
+            echo "           Wirksam ab der nächsten SSH-Anmeldung oder sofort mit:  export PATH=\"\$PATH:$1\""
+            return 0
+        fi
+        rm -f "$1/.path_overlay"
+    fi
     echo "Befehl:    konnte nicht in den PATH eingetragen werden (Dateisystem schreibgeschützt)."
     echo "           Pro Sitzung:  export PATH=\"\$PATH:$1\""
     return 1
 }
 
+profile_overlay_active() { grep -q "$PATH_MARK" /etc/profile 2>/dev/null; }
+
+ensure_profile_overlay() {  # ensure_profile_overlay <ordner> – idempotent, für Boot und install
+    _od="${1:-$BASE_DIR}"
+    [ -f "$_od/.path_overlay" ] || return 0
+    profile_overlay_active && return 0
+    # /etc/profile ist hier das Original der Firmware → Kopie mit PATH-Zeile erzeugen
+    { cat /etc/profile; echo
+      echo "case \":\$PATH:\" in *\":$_od:\"*) ;; *) export PATH=\"\$PATH:$_od\" ;; esac $PATH_MARK"
+    } > "$_od/profile.overlay"
+    chmod 644 "$_od/profile.overlay"
+    if mount -o bind "$_od/profile.overlay" /etc/profile 2>>"$LOG_FILE" && profile_overlay_active; then
+        log INFO "/etc/profile mit PATH-Eintrag überlagert (Bind-Mount)"
+        return 0
+    fi
+    log WARN "Bind-Mount von /etc/profile fehlgeschlagen"
+    return 1
+}
+
+remove_profile_overlay() {
+    profile_overlay_active && umount /etc/profile 2>/dev/null
+    rm -f "$BASE_DIR/.path_overlay" "$BASE_DIR/profile.overlay"
+}
+
 uninstall_path() {
+    remove_profile_overlay
     for _pd in $PATH_LINK_DIRS; do
         if [ -L "$_pd/dustbin.sh" ]; then
             case "$(readlink "$_pd/dustbin.sh")" in */dustbin-helper/dustbin.sh) rm -f "$_pd/dustbin.sh" ;; esac
@@ -873,6 +909,7 @@ uninstall_path() {
 path_status() {
     _cv="$(command -v dustbin.sh 2>/dev/null)"
     if [ -n "$_cv" ]; then echo "ja ($_cv)"; return 0; fi
+    profile_overlay_active && { echo "nach neuer Anmeldung (/etc/profile überlagert)"; return 0; }
     for _pf in $(path_profiles); do
         [ -f "$_pf" ] && grep -q "$PATH_MARK" "$_pf" && { echo "nach neuer Anmeldung ($_pf)"; return 0; }
     done

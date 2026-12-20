@@ -37,7 +37,7 @@ vi /data/dustbin-helper/dustbin.conf    # MQTT_USER / MQTT_PASS eintragen
 /data/dustbin-helper/dustbin.sh start
 ```
 
-`install` macht außerdem `dustbin.sh` ohne Pfadangabe aufrufbar. Ist das Root-Dateisystem beschreibbar (S5), legt es einen Symlink in `/usr/local/bin` an. Ist es schreibgeschützt (S7), trägt es den Ordner in `~/.profile` bzw. `~/.bashrc` in den PATH ein, wirksam ab der nächsten SSH-Anmeldung. Ob das geklappt hat, zeigt `dustbin.sh status` unter „Im PATH“.
+`install` macht außerdem `dustbin.sh` ohne Pfadangabe aufrufbar. Ist das Root-Dateisystem beschreibbar (S5), legt es einen Symlink in `/usr/local/bin` an. Ist es schreibgeschützt, trägt es den Ordner in `~/.profile` bzw. `~/.bashrc` in den PATH ein. Ist auch `/root` schreibgeschützt (S7), überlagert es `/etc/profile` per Bind-Mount mit einer Kopie, die den PATH-Eintrag enthält. Das wird bei jedem Start erneuert, `/root` und `.ssh` bleiben unangetastet. In beiden Fällen wirkt es ab der nächsten SSH-Anmeldung. Ob das geklappt hat, zeigt `dustbin.sh status` unter „Im PATH“.
 
 Broker-Host, Topic-Präfix, Identifier und die MQTT-Zugangsdaten liest das Script automatisch aus `valetudo_config.json`. Wenn das nicht klappt, trägst du sie in `dustbin.conf` ein. TLS wird nicht unterstützt, nutze also den unverschlüsselten Port, meist 1883.
 
