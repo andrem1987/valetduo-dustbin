@@ -19,9 +19,17 @@
 #  Reines POSIX-sh (busybox ash, dash, bash), keine externen Pakete nötig.
 # =============================================================================
 
-VERSION="1.3.0"
+VERSION="1.3.1"
 
-SELF="$(readlink -f "$0" 2>/dev/null || echo "$0")"
+# Echten Pfad ermitteln – auch wenn über einen Symlink im PATH aufgerufen
+SELF="$(readlink -f "$0" 2>/dev/null)"
+if [ -z "$SELF" ]; then
+    SELF="$0"
+    while [ -L "$SELF" ]; do
+        _lt="$(readlink "$SELF")"
+        case "$_lt" in /*) SELF="$_lt" ;; *) SELF="$(dirname "$SELF")/$_lt" ;; esac
+    done
+fi
 BASE_DIR="$(cd "$(dirname "$SELF")" && pwd)"
 CONF="${DUSTBIN_CONF:-$BASE_DIR/dustbin.conf}"
 RUN_DIR="/tmp/dustbin-helper"
@@ -665,6 +673,7 @@ cmd_status() {
     echo "Firmware-Log:  LOG_LEVEL=$(rrlog_current_level)${RRLOG_LEVEL:+ (Soll $RRLOG_LEVEL)}  Archiv: ${_rad:-?} $(du -sk "$_rad" 2>/dev/null | awk '{printf "%.1f MB", $1/1024}')  Limit: $([ "${RRLOG_ARCHIVE_MAX_MB:-0}" -gt 0 ] 2>/dev/null && echo "$RRLOG_ARCHIVE_MAX_MB MB" || echo aus)"
     echo "Ansagen:       $SOUND_WATCH  ($SOUND_PROCESS: '$SOUND_REMOVED_REGEX' / '$SOUND_INSERTED_REGEX')"
     echo "Autostart:     $(hook_status)"
+    echo "Im PATH:       $(path_status)"
     echo "Konfiguration: $CONF"
     echo "--- letzte Logzeilen ($LOG_FILE) ---"
     tail -n 15 "$LOG_FILE" 2>/dev/null
@@ -793,6 +802,7 @@ EOF
         echo "WARNUNG: Kein Autostart-Mechanismus gefunden. Bitte 'dustbin.sh report' ausführen und mir schicken."
     fi
 
+    install_path "$_target"
     echo
     echo "Nächste Schritte:"
     echo "  1. vi $_target/dustbin.conf   (MQTT_USER/MQTT_PASS prüfen)"
@@ -804,12 +814,75 @@ EOF
     fi
 }
 
+# ------------------------------------------------------- Befehl im PATH --
+PATH_LINK_DIRS="${PATH_LINK_DIRS:-/usr/local/bin /usr/local/sbin /usr/bin /usr/sbin /bin}"
+PATH_MARK="# dustbin-helper-path"
+
+path_profiles() {
+    _hm="${HOME:-/root}"
+    echo "$_hm/.profile"
+    have bash && echo "$_hm/.bashrc"
+    echo "$_hm/.ashrc"
+}
+
+install_path() {  # install_path <zielordner>
+    # 1) Symlink in ein beschreibbares Verzeichnis aus dem PATH (S5: Root-FS beschreibbar)
+    for _pd in $PATH_LINK_DIRS; do
+        case ":$PATH:" in *":$_pd:"*) ;; *) continue ;; esac
+        [ -d "$_pd" ] && [ -w "$_pd" ] || continue
+        if ln -sf "$1/dustbin.sh" "$_pd/dustbin.sh" 2>/dev/null && [ -L "$_pd/dustbin.sh" ]; then
+            echo "Befehl:    dustbin.sh  (Symlink $_pd/dustbin.sh -> $1/dustbin.sh)"
+            return 0
+        fi
+    done
+    # 2) Root-FS read-only (S7): Ordner über die Shell-Profile in den PATH aufnehmen
+    _pline="case \":\$PATH:\" in *\":$1:\"*) ;; *) export PATH=\"\$PATH:$1\" ;; esac $PATH_MARK"
+    _pok=""
+    for _pf in $(path_profiles); do
+        [ -d "$(dirname "$_pf")" ] || continue
+        if [ -f "$_pf" ] && grep -q "$PATH_MARK" "$_pf"; then _pok="$_pok $_pf"; continue; fi
+        if { [ -f "$_pf" ] && [ -w "$_pf" ]; } || { [ ! -e "$_pf" ] && touch "$_pf" 2>/dev/null; }; then
+            printf '%s\n' "$_pline" >> "$_pf" 2>/dev/null && _pok="$_pok $_pf"
+        fi
+    done
+    if [ -n "$_pok" ]; then
+        echo "Befehl:    dustbin.sh  (PATH ergänzt in:$_pok)"
+        echo "           Wirksam ab der nächsten SSH-Anmeldung oder sofort mit:  export PATH=\"\$PATH:$1\""
+        return 0
+    fi
+    echo "Befehl:    konnte nicht in den PATH eingetragen werden (Dateisystem schreibgeschützt)."
+    echo "           Pro Sitzung:  export PATH=\"\$PATH:$1\""
+    return 1
+}
+
+uninstall_path() {
+    for _pd in $PATH_LINK_DIRS; do
+        if [ -L "$_pd/dustbin.sh" ]; then
+            case "$(readlink "$_pd/dustbin.sh")" in */dustbin-helper/dustbin.sh) rm -f "$_pd/dustbin.sh" ;; esac
+        fi
+    done
+    for _pf in $(path_profiles); do
+        [ -f "$_pf" ] && grep -q "$PATH_MARK" "$_pf" || continue
+        grep -v "$PATH_MARK" "$_pf" > "$_pf.dbtmp"; cat "$_pf.dbtmp" > "$_pf"; rm -f "$_pf.dbtmp"
+    done
+}
+
+path_status() {
+    _cv="$(command -v dustbin.sh 2>/dev/null)"
+    if [ -n "$_cv" ]; then echo "ja ($_cv)"; return 0; fi
+    for _pf in $(path_profiles); do
+        [ -f "$_pf" ] && grep -q "$PATH_MARK" "$_pf" && { echo "nach neuer Anmeldung ($_pf)"; return 0; }
+    done
+    echo "nein – 'dustbin.sh install' ausführen"
+}
+
 cmd_uninstall() {
     cmd_stop >/dev/null 2>&1
     have initctl && initctl stop dustbin-helper >/dev/null 2>&1
     for _h in /data/_root_postboot.sh /mnt/data/_root_postboot.sh /mnt/reserve/_root.sh /etc/rc.local; do remove_hook_block "$_h"; done
     rm -f /etc/init/dustbin-helper.conf
-    echo "Autostart entfernt. Dateien liegen weiter in $BASE_DIR (bei Bedarf: rm -r $BASE_DIR)."
+    uninstall_path
+    echo "Autostart und PATH-Eintrag entfernt. Dateien liegen weiter in $BASE_DIR (bei Bedarf: rm -r $BASE_DIR)."
 }
 
 # ---------------------------------------------------------------- Debugging --
