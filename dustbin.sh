@@ -19,7 +19,7 @@
 #  Reines POSIX-sh (busybox ash, dash, bash), keine externen Pakete nötig.
 # =============================================================================
 
-VERSION="1.3.1"
+VERSION="1.4.0"
 
 # Echten Pfad ermitteln – auch wenn über einen Symlink im PATH aufgerufen
 SELF="$(readlink -f "$0" 2>/dev/null)"
@@ -67,7 +67,7 @@ SOUND_POLL="0.3"             # Sekunden (Bruchteile via sleep oder bash, sonst 1
 RRLOG_LEVEL=""               # z. B. 6 (INFO): Firmware-Loglevel in rrlog.conf erzwingen; leer = nicht anfassen
 RRLOG_CONF="/opt/rockrobo/rrlog/rrlog.conf"
 RRLOG_ARCHIVE_DIR=""         # leer = /mnt/data/rockrobo/rrlog bzw. /data/rockrobo/rrlog
-RRLOG_ARCHIVE_MAX_MB="0"     # >0: älteste Log-Archive löschen, wenn das Verzeichnis größer wird
+RRLOG_ARCHIVE_MAX_MB=""      # >0: älteste Log-Archive löschen, wenn größer | 0 = aus | leer = Preset (Roborock: 50)
 RRLOG_PRUNE_INTERVAL="600"   # Sekunden zwischen Größenprüfungen
 REMOVED_REGEX=""             # Logzeile beim Entnehmen  (via "learn" ermitteln)
 INSERTED_REGEX=""            # Logzeile beim Einsetzen  (via "learn" ermitteln)
@@ -197,6 +197,8 @@ apply_preset() {
     fi
     # 2) Ältere Firmware (S5 verifiziert): RoboController öffnet bin_out.wav / bin_in.wav
     [ "$SOUND_WATCH" = "auto" ] && SOUND_WATCH="on"
+    # 3) rrlog-Archiv auf dem Flash begrenzen, falls nicht explizit konfiguriert
+    if [ -z "$RRLOG_ARCHIVE_MAX_MB" ]; then RRLOG_ARCHIVE_MAX_MB="50"; RRLOG_ARCHIVE_LIMIT_SRC="Preset"; fi
     return 0
 }
 
@@ -670,7 +672,7 @@ cmd_status() {
     echo "Log-Muster:    entnommen='${REMOVED_REGEX}'  eingesetzt='${INSERTED_REGEX}'${PRESET_ACTIVE:+  (Preset $PRESET_ACTIVE)}"
     echo "Log-Dateien:   $LOG_FILES"
     _rad="$(rrlog_archive_dir)"
-    echo "Firmware-Log:  LOG_LEVEL=$(rrlog_current_level)${RRLOG_LEVEL:+ (Soll $RRLOG_LEVEL)}  Archiv: ${_rad:-?} $(du -sk "$_rad" 2>/dev/null | awk '{printf "%.1f MB", $1/1024}')  Limit: $([ "${RRLOG_ARCHIVE_MAX_MB:-0}" -gt 0 ] 2>/dev/null && echo "$RRLOG_ARCHIVE_MAX_MB MB" || echo aus)"
+    echo "Firmware-Log:  LOG_LEVEL=$(rrlog_current_level)${RRLOG_LEVEL:+ (Soll $RRLOG_LEVEL)}  Archiv: ${_rad:-?} $(du -sk "$_rad" 2>/dev/null | awk '{printf "%.1f MB", $1/1024}')  Limit: $([ "${RRLOG_ARCHIVE_MAX_MB:-0}" -gt 0 ] 2>/dev/null && echo "$RRLOG_ARCHIVE_MAX_MB MB${RRLOG_ARCHIVE_LIMIT_SRC:+ ($RRLOG_ARCHIVE_LIMIT_SRC)}" || echo aus)"
     echo "Ansagen:       $SOUND_WATCH  ($SOUND_PROCESS: '$SOUND_REMOVED_REGEX' / '$SOUND_INSERTED_REGEX')"
     echo "Autostart:     $(hook_status)"
     echo "Im PATH:       $(path_status)"
@@ -713,7 +715,8 @@ INSERTED_REGEX=""
 # LOG_FILES="/run/shm/*.log /dev/shm/*.log /mnt/data/rockrobo/rrlog/*.log /data/rockrobo/rrlog/*.log"
 # Firmware-Log: Loglevel erzwingen (S5: 6 nötig für EVENTTASK-Log) und Archiv begrenzen
 RRLOG_LEVEL=""
-RRLOG_ARCHIVE_MAX_MB="0"
+# Leer = Standard (Roborock: 50 MB), 0 = nie löschen, sonst Limit in MB
+RRLOG_ARCHIVE_MAX_MB=""
 
 API_INTERVAL="10"
 POLL_INTERVAL="2"

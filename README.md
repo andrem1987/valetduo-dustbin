@@ -102,6 +102,7 @@ Mit `LOG_LEVEL=6` in `/opt/rockrobo/rrlog/rrlog.conf` schreibt auch der S5 `RE_M
 ```sh
 RRLOG_LEVEL="6"              # wird bei jedem Start geprüft und ggf. wieder gesetzt (z. B. nach Firmware-Flash)
 RRLOG_ARCHIVE_MAX_MB="50"    # älteste Ordner in /mnt/data/rockrobo/rrlog löschen, sobald > 50 MB
+                             # (Standard bei Roborock: 50; "0" = nie löschen)
 ```
 
 - Beim ersten Ändern legt das Script die Original-Datei als `rrlog.conf.orig` im Script-Ordner ab. Das neue Loglevel wirkt erst nach einem **Neustart** des Roboters.
