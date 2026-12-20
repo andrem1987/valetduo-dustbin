@@ -54,7 +54,15 @@ Welcher Mechanismus aktiv ist, zeigt `dustbin.sh status` unter „Autostart“. 
 
 Prüfen: Roboter neu starten (`reboot`), nach etwa 1 Minute `dustbin.sh status`.
 
-> Achtung S5: Ein Firmware-Update über dustbuilder kann das Root-Dateisystem überschreiben, also auch den upstart-Job. Script und Config unter `/mnt/data` bleiben erhalten. Danach einfach `dustbin.sh install` erneut ausführen.
+### Nach Updates
+
+| Ereignis | Was passiert | Zu tun |
+|---|---|---|
+| **Valetudo-Update** (Updater im Webinterface) | ersetzt nur die Valetudo-Programmdatei. Script, Config, Autostart und `rrlog.conf` bleiben unverändert. | **nichts** |
+| **Roborock-Firmware-Update** (neues dustbuilder-Image flashen) | ersetzt das Root-Dateisystem. Script und Config in `/mnt/data` bleiben erhalten. Beim S5 gehen der Autostart in `/etc/rc.local` und `LOG_LEVEL=6` in `rrlog.conf` verloren. Beim S7 ist unklar, ob `/mnt/reserve/_root.sh` erhalten bleibt. | `dustbin.sh install`, dann `reboot` |
+| **Werksreset** | löscht `/mnt/data`, also auch Valetudo und das Script | Script neu hochladen und installieren |
+
+Nach einem Firmware-Flash setzt das Script mit `RRLOG_LEVEL="6"` beim ersten Start das Loglevel automatisch wieder. Wirksam wird es aber erst nach dem nächsten Neustart, daher das `reboot`. `install` kannst du beliebig oft ausführen: Vorhandene Autostart-Einträge werden erst entfernt und dann neu gesetzt.
 
 Entfernen: `dustbin.sh uninstall`
 
@@ -90,7 +98,7 @@ Für andere Geräte sucht `dustbin.sh probe` nach solchen Signalen: geöffnete S
 Mit `LOG_LEVEL=6` in `/opt/rockrobo/rrlog/rrlog.conf` schreibt auch der S5 `RE_Mcu_BinOut`/`RE_Mcu_BinIn` in `EVENTTASK_normal.log`. Das ist verifiziert und funktioniert auch bei stumm geschalteter Sprachausgabe. Das Script kann das dauerhaft sicherstellen und die Log-Archive auf dem Flash begrenzen:
 
 ```sh
-RRLOG_LEVEL="6"              # wird bei jedem Start geprüft und ggf. wieder gesetzt (z. B. nach Firmware-Update)
+RRLOG_LEVEL="6"              # wird bei jedem Start geprüft und ggf. wieder gesetzt (z. B. nach Firmware-Flash)
 RRLOG_ARCHIVE_MAX_MB="50"    # älteste Ordner in /mnt/data/rockrobo/rrlog löschen, sobald > 50 MB
 ```
 
