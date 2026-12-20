@@ -19,7 +19,7 @@
 #  Reines POSIX-sh (busybox ash, dash, bash), keine externen Pakete nötig.
 # =============================================================================
 
-VERSION="1.2.0"
+VERSION="1.3.0"
 
 SELF="$(readlink -f "$0" 2>/dev/null || echo "$0")"
 BASE_DIR="$(cd "$(dirname "$SELF")" && pwd)"
@@ -56,6 +56,11 @@ SOUND_PROCESS="RoboController"
 SOUND_REMOVED_REGEX='/bin_out\.(wav|ogg)'
 SOUND_INSERTED_REGEX='/bin_in\.(wav|ogg)'
 SOUND_POLL="0.3"             # Sekunden (Bruchteile via sleep oder bash, sonst 1 s)
+RRLOG_LEVEL=""               # z. B. 6 (INFO): Firmware-Loglevel in rrlog.conf erzwingen; leer = nicht anfassen
+RRLOG_CONF="/opt/rockrobo/rrlog/rrlog.conf"
+RRLOG_ARCHIVE_DIR=""         # leer = /mnt/data/rockrobo/rrlog bzw. /data/rockrobo/rrlog
+RRLOG_ARCHIVE_MAX_MB="0"     # >0: älteste Log-Archive löschen, wenn das Verzeichnis größer wird
+RRLOG_PRUNE_INTERVAL="600"   # Sekunden zwischen Größenprüfungen
 REMOVED_REGEX=""             # Logzeile beim Entnehmen  (via "learn" ermitteln)
 INSERTED_REGEX=""            # Logzeile beim Einsetzen  (via "learn" ermitteln)
 API_MISSING_REGEX='missing_dustbin|[Dd]ustbin (is )?(missing|not installed)|[Bb]in (is )?missing|"error_code": *9[,}]'
@@ -448,6 +453,63 @@ check_api() {
     fi
 }
 
+# ------------------------------------------------ Firmware-Log (rrlogd) --
+rrlog_current_level() {
+    sed -n 's/^LOG_LEVEL=\([0-9]*\).*/\1/p' "$RRLOG_CONF" 2>/dev/null | head -n 1
+}
+
+ensure_rrlog_level() {
+    [ -z "$RRLOG_LEVEL" ] && return 0
+    if [ ! -f "$RRLOG_CONF" ]; then log WARN "RRLOG_LEVEL gesetzt, aber $RRLOG_CONF fehlt"; return 0; fi
+    _cur="$(rrlog_current_level)"
+    if [ "$_cur" = "$RRLOG_LEVEL" ]; then log DEBUG "rrlog LOG_LEVEL ist bereits $RRLOG_LEVEL"; return 0; fi
+    if ! grep -q '^LOG_LEVEL=' "$RRLOG_CONF"; then log WARN "$RRLOG_CONF enthält kein LOG_LEVEL – nichts geändert"; return 0; fi
+    if [ ! -w "$RRLOG_CONF" ] || ! touch "$RRLOG_CONF" 2>/dev/null; then
+        log WARN "$RRLOG_CONF nicht beschreibbar (Root-Dateisystem read-only?) – LOG_LEVEL bleibt $_cur"
+        return 0
+    fi
+    [ -f "$BASE_DIR/rrlog.conf.orig" ] || cp -f "$RRLOG_CONF" "$BASE_DIR/rrlog.conf.orig"
+    sed "s/^LOG_LEVEL=.*/LOG_LEVEL=$RRLOG_LEVEL/" "$RRLOG_CONF" > "$RUN_DIR/rrlog.conf.tmp" \
+        && cat "$RUN_DIR/rrlog.conf.tmp" > "$RRLOG_CONF"
+    rm -f "$RUN_DIR/rrlog.conf.tmp"
+    log WARN "rrlog LOG_LEVEL $_cur -> $RRLOG_LEVEL gesetzt (Original: $BASE_DIR/rrlog.conf.orig) – wirksam nach Neustart des Roboters"
+}
+
+rrlog_archive_dir() {
+    if [ -n "$RRLOG_ARCHIVE_DIR" ]; then echo "$RRLOG_ARCHIVE_DIR"; return 0; fi
+    for _ad in /mnt/data/rockrobo/rrlog /data/rockrobo/rrlog; do
+        [ -d "$_ad" ] && { echo "$_ad"; return 0; }
+    done
+    return 1
+}
+
+prune_rrlog() {
+    [ "${RRLOG_ARCHIVE_MAX_MB:-0}" -gt 0 ] 2>/dev/null || return 0
+    _ad="$(rrlog_archive_dir)" || return 0
+    case "$_ad" in */rrlog) ;; *) log WARN "RRLOG_ARCHIVE_DIR '$_ad' endet nicht auf /rrlog – Aufräumen übersprungen"; return 0 ;; esac
+    _kb="$(du -sk "$_ad" 2>/dev/null | awk '{print $1}')"
+    _max=$(( RRLOG_ARCHIVE_MAX_MB * 1024 ))
+    log DEBUG "rrlog-Archiv $_ad: ${_kb:-?} KB (Limit $_max KB)"
+    [ -n "$_kb" ] && [ "$_kb" -gt "$_max" ] || return 0
+    # Archiv-Ordner heißen <Zähler>.<Datum>_…  → Namenssortierung = zeitliche Reihenfolge
+    ls -1 "$_ad" 2>/dev/null | grep -E '^[0-9]{6}\.' | sort > "$RUN_DIR/rrlog_entries"
+    _newest="$(tail -n 1 "$RUN_DIR/rrlog_entries")"
+    _del=0; _before="$_kb"
+    while read -r _e; do
+        [ "$_kb" -le "$_max" ] && break
+        [ -z "$_e" ] || [ "$_e" = "$_newest" ] && continue
+        _sz="$(du -sk "$_ad/$_e" 2>/dev/null | awk '{print $1}')"
+        rm -rf "${_ad:?}/${_e:?}" && { _kb=$(( _kb - ${_sz:-0} )); _del=$(( _del + 1 )); }
+    done < "$RUN_DIR/rrlog_entries"
+    rm -f "$RUN_DIR/rrlog_entries"
+    log INFO "rrlog-Archiv aufgeräumt: $_del Ordner gelöscht, $_before KB -> $_kb KB (Limit $_max KB)"
+}
+
+cmd_rrlog_restore() {
+    if [ ! -f "$BASE_DIR/rrlog.conf.orig" ]; then echo "Keine Sicherung $BASE_DIR/rrlog.conf.orig vorhanden."; return 1; fi
+    cat "$BASE_DIR/rrlog.conf.orig" > "$RRLOG_CONF" && echo "Original wiederhergestellt (LOG_LEVEL=$(rrlog_current_level)). Bitte RRLOG_LEVEL in der Config leeren und Roboter neu starten."
+}
+
 # ------------------------------------------------------ Ansage-Erkennung --
 SOUND_PID=""
 SOUND_NEXT_SEARCH="0"
@@ -513,6 +575,7 @@ cmd_run() {
     [ -n "$PRESET_ACTIVE" ] && log INFO "Preset '$PRESET_ACTIVE' aktiv: entnommen='$REMOVED_REGEX' eingesetzt='$INSERTED_REGEX' in $LOG_FILES"
     [ "$SOUND_WATCH" = "on" ] && log INFO "Ansage-Erkennung aktiv: $SOUND_PROCESS öffnet '$SOUND_REMOVED_REGEX' / '$SOUND_INSERTED_REGEX'"
     [ -z "$REMOVED_REGEX$INSERTED_REGEX" ] && log INFO "Keine Log-Muster gesetzt – nur API-Erkennung aktiv (für Muster: 'dustbin.sh learn')"
+    ensure_rrlog_level
     rm -f "$RUN_DIR"/off/* 2>/dev/null
     watch_logs   # Startpositionen der Logdateien sofort festhalten
     check_api
@@ -520,7 +583,8 @@ cmd_run() {
         set_state "$INITIAL_STATE" "initial"
     fi
     [ "$SOUND_WATCH" = "on" ] && { init_short_sleep; watch_sound; }
-    _last_api="$(now)"; _last_logs=0; _loop=0
+    prune_rrlog
+    _last_api="$(now)"; _last_logs=0; _last_prune="$(now)"; _loop=0
     while :; do
         _ts="$(now)"
         watch_sound
@@ -529,6 +593,9 @@ cmd_run() {
         fi
         if [ $(( _ts - _last_api )) -ge "$API_INTERVAL" ] && [ "$API_INTERVAL" != "0" ]; then
             check_api; _last_api="$_ts"
+        fi
+        if [ $(( _ts - _last_prune )) -ge "$RRLOG_PRUNE_INTERVAL" ]; then
+            prune_rrlog; _last_prune="$_ts"
         fi
         if [ -n "$STATE" ] && [ $(( _ts - LAST_PUBLISH )) -ge "$REPUBLISH_INTERVAL" ]; then
             log DEBUG "Heartbeat-Publish"
@@ -594,6 +661,8 @@ cmd_status() {
     echo "Topic:         $DUSTBIN_TOPIC"
     echo "Log-Muster:    entnommen='${REMOVED_REGEX}'  eingesetzt='${INSERTED_REGEX}'${PRESET_ACTIVE:+  (Preset $PRESET_ACTIVE)}"
     echo "Log-Dateien:   $LOG_FILES"
+    _rad="$(rrlog_archive_dir)"
+    echo "Firmware-Log:  LOG_LEVEL=$(rrlog_current_level)${RRLOG_LEVEL:+ (Soll $RRLOG_LEVEL)}  Archiv: ${_rad:-?} $(du -sk "$_rad" 2>/dev/null | awk '{printf "%.1f MB", $1/1024}')  Limit: $([ "${RRLOG_ARCHIVE_MAX_MB:-0}" -gt 0 ] 2>/dev/null && echo "$RRLOG_ARCHIVE_MAX_MB MB" || echo aus)"
     echo "Ansagen:       $SOUND_WATCH  ($SOUND_PROCESS: '$SOUND_REMOVED_REGEX' / '$SOUND_INSERTED_REGEX')"
     echo "Autostart:     $(hook_status)"
     echo "Konfiguration: $CONF"
@@ -633,13 +702,9 @@ PRESET="auto"
 REMOVED_REGEX=""
 INSERTED_REGEX=""
 # LOG_FILES="/run/shm/*.log /dev/shm/*.log /mnt/data/rockrobo/rrlog/*.log /data/rockrobo/rrlog/*.log"
-LOG_FILES_DEFAULT="$LOG_FILES"
-PRESET="auto"                # auto = bekannte Muster nutzen, wenn keine eigenen gesetzt | off
-SOUND_WATCH="auto"           # auto (per Preset) | on | off – geöffnete Ansage-Dateien beobachten
-SOUND_PROCESS="RoboController"
-SOUND_REMOVED_REGEX='/bin_out\.(wav|ogg)'
-SOUND_INSERTED_REGEX='/bin_in\.(wav|ogg)'
-SOUND_POLL="0.3"             # Sekunden (Bruchteile via sleep oder bash, sonst 1 s)
+# Firmware-Log: Loglevel erzwingen (S5: 6 nötig für EVENTTASK-Log) und Archiv begrenzen
+RRLOG_LEVEL=""
+RRLOG_ARCHIVE_MAX_MB="0"
 
 API_INTERVAL="10"
 POLL_INTERVAL="2"
@@ -1027,12 +1092,14 @@ cmd_report() {
         echo "CONF=$CONF"
         for _v in MQTT_HOST MQTT_PORT MQTT_USER MQTT_BACKEND TOPIC_PREFIX IDENTIFIER DUSTBIN_TOPIC VALETUDO_URL \
                   POLL_INTERVAL API_INTERVAL REPUBLISH_INTERVAL INITIAL_STATE LOG_FILES REMOVED_REGEX INSERTED_REGEX \
-                  API_MISSING_REGEX PRESET PRESET_ACTIVE SOUND_WATCH SOUND_PROCESS SOUND_REMOVED_REGEX SOUND_INSERTED_REGEX SOUND_POLL DEBUG; do
+                  API_MISSING_REGEX PRESET PRESET_ACTIVE SOUND_WATCH SOUND_PROCESS SOUND_REMOVED_REGEX SOUND_INSERTED_REGEX SOUND_POLL RRLOG_LEVEL RRLOG_ARCHIVE_DIR RRLOG_ARCHIVE_MAX_MB DEBUG; do
             eval "echo \"$_v=\${$_v}\""
         done
         echo "MQTT_PASS=$([ -n "$MQTT_PASS" ] && echo '*** (gesetzt)' || echo '<leer>')"
         echo "VALETUDO_PASS=$([ -n "$VALETUDO_PASS" ] && echo '*** (gesetzt)' || echo '<leer>')"
         echo "Valetudo-Config: $(find_valetudo_config || echo 'nicht gefunden')"
+        echo "rrlog LOG_LEVEL (ist): $(rrlog_current_level)"
+        echo "rrlog-Archiv: $(du -sk "$(rrlog_archive_dir)" 2>/dev/null)  Einträge: $(ls -1 "$(rrlog_archive_dir)" 2>/dev/null | wc -l)"
     } > "$_rd/config_effektiv.txt"
     [ -f "$CONF" ] && cp "$CONF" "$_rd/dustbin.conf"
     cp "$LOG_FILE" "$LOG_FILE.1" "$_rd/" 2>/dev/null
@@ -1069,6 +1136,7 @@ case "$1" in
     publish)    cmd_publish "$2" ;;
     learn)      cmd_learn ;;
     probe)      cmd_probe ;;
+    rrlog-restore) cmd_rrlog_restore ;;
     report)     cmd_report ;;
     log)        tail -n 50 -f "$LOG_FILE" ;;
     version)    echo "$VERSION" ;;
@@ -1083,6 +1151,7 @@ dustbin-helper $VERSION – Staubbehälter-Status für Valetudo per MQTT
   test-mqtt       Verbindung zum Broker testen
   publish X       true/false einmalig senden (openHAB testen)
   learn           Log-Muster für Entnehmen/Einsetzen ermitteln
+  rrlog-restore   Original-rrlog.conf zurückspielen
   probe           Alternative Signale suchen (Sounddateien, GPIOs) – falls learn nichts findet
   report          Debug-Archiv erstellen (zum Weitergeben)
   log             Log live verfolgen

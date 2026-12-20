@@ -85,6 +85,21 @@ Einschränkung: Wenn die Sprachausgabe stumm geschaltet ist, wird die Datei mög
 
 Für andere Geräte sucht `dustbin.sh probe` nach solchen Signalen: geöffnete Sounddateien, `/sys/class/switch`, GPIOs und Interrupts. Außerdem sammelt es die rrlog-Konfiguration.
 
+### Firmware-Loglevel erhöhen (S5) mit Größenlimit
+
+Mit `LOG_LEVEL=6` in `/opt/rockrobo/rrlog/rrlog.conf` schreibt auch der S5 `RE_Mcu_BinOut`/`RE_Mcu_BinIn` in `EVENTTASK_normal.log`. Das ist verifiziert und funktioniert auch bei stumm geschalteter Sprachausgabe. Das Script kann das dauerhaft sicherstellen und die Log-Archive auf dem Flash begrenzen:
+
+```sh
+RRLOG_LEVEL="6"              # wird bei jedem Start geprüft und ggf. wieder gesetzt (z. B. nach Firmware-Update)
+RRLOG_ARCHIVE_MAX_MB="50"    # älteste Ordner in /mnt/data/rockrobo/rrlog löschen, sobald > 50 MB
+```
+
+- Beim ersten Ändern legt das Script die Original-Datei als `rrlog.conf.orig` im Script-Ordner ab. Das neue Loglevel wirkt erst nach einem **Neustart** des Roboters.
+- Gelöscht werden nur nummerierte Archiv-Ordner (`004754.2025…`) in `…/rrlog`, älteste zuerst, nie der neueste. Geprüft wird beim Start und danach alle 10 Minuten.
+- Die laufenden Logs in `/run/shm` liegen im RAM und werden von `rrlogd` selbst rotiert. Das Script fasst sie nicht an.
+- Zurück zum Original: `dustbin.sh rrlog-restore`, dann `RRLOG_LEVEL` leeren und neu starten.
+- Beim S7 ist das Root-Dateisystem read-only. Dort lässt sich `rrlog.conf` nicht ändern (das Script meldet das im Log), das Archivlimit funktioniert aber.
+
 ## Debugging
 
 | Befehl | Zweck |
