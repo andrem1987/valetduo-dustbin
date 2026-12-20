@@ -19,7 +19,7 @@
 #  Reines POSIX-sh (busybox ash, dash, bash), keine externen Pakete nötig.
 # =============================================================================
 
-VERSION="1.0.0"
+VERSION="1.0.1"
 
 SELF="$(readlink -f "$0" 2>/dev/null || echo "$0")"
 BASE_DIR="$(cd "$(dirname "$SELF")" && pwd)"
@@ -219,7 +219,10 @@ run_with_timeout() {  # run_with_timeout <sek> <cmd...>
 
 _send_nc() {
     _nc="$(find_nc)" || return 1
-    ( cat "$RUN_DIR/pkt.bin"; sleep 1 ) | $_nc "$MQTT_HOST" "$MQTT_PORT" > "$RUN_DIR/resp.bin" 2>>"$LOG_FILE"
+    ( cat "$RUN_DIR/pkt.bin"; sleep 2 ) | $_nc "$MQTT_HOST" "$MQTT_PORT" > "$RUN_DIR/resp.bin" 2>"$RUN_DIR/nc.err"
+    _rc=$?
+    [ -s "$RUN_DIR/nc.err" ] && log WARN "nc meldet (rc=$_rc): $(head -c 300 "$RUN_DIR/nc.err" 2>/dev/null | tr '\n' ' ')"
+    return $_rc
 }
 
 _send_bash() {
@@ -227,10 +230,34 @@ _send_bash() {
         "$MQTT_HOST" "$MQTT_PORT" "$RUN_DIR/pkt.bin" "$RUN_DIR/resp.bin" 2>>"$LOG_FILE"
 }
 
-mqtt_publish() {  # mqtt_publish <topic> <payload>   (retained)
-    _topic="$1"; _payload="$2"
-    log DEBUG "MQTT -> $_topic = $_payload (Backend: $BACKEND)"
-    case "$BACKEND" in
+available_backends() {
+    _ab=""
+    have mosquitto_pub && _ab="mosquitto"
+    find_nc >/dev/null && _ab="$_ab nc"
+    have bash && _ab="$_ab bash"
+    echo $_ab
+}
+
+mqtt_publish() {  # mqtt_publish <topic> <payload>  – bei "auto" mit Fallback auf andere Backends
+    _mqtt_publish_via "$BACKEND" "$1" "$2" && return 0
+    [ "$MQTT_BACKEND" != "auto" ] && return 1
+    # Broker hat geantwortet (z. B. Auth-Fehler) → anderes Backend hilft nicht
+    case "$LAST_CONNACK" in [1-9]) return 1 ;; esac
+    for _alt in $(available_backends); do
+        [ "$_alt" = "$BACKEND" ] && continue
+        log INFO "Versuche Fallback-Backend: $_alt"
+        if _mqtt_publish_via "$_alt" "$1" "$2"; then
+            log INFO "Backend '$_alt' funktioniert – wechsle von '$BACKEND'"
+            BACKEND="$_alt"; return 0
+        fi
+    done
+    return 1
+}
+
+_mqtt_publish_via() {  # _mqtt_publish_via <backend> <topic> <payload>   (retained)
+    _be="$1"; _topic="$2"; _payload="$3"
+    log DEBUG "MQTT -> $_topic = $_payload (Backend: $_be)"
+    case "$_be" in
         mosquitto)
             set -- -h "$MQTT_HOST" -p "$MQTT_PORT" -i "$MQTT_CLIENT_ID" -r -q 0 -t "$_topic" -m "$_payload"
             [ -n "$MQTT_USER" ] && set -- "$@" -u "$MQTT_USER"
@@ -243,7 +270,7 @@ mqtt_publish() {  # mqtt_publish <topic> <payload>   (retained)
         nc|bash)
             mqtt_build "$_topic" "$_payload" > "$RUN_DIR/pkt.bin"
             : > "$RUN_DIR/resp.bin"
-            if [ "$BACKEND" = "nc" ]; then run_with_timeout 8 _send_nc; else run_with_timeout 8 _send_bash; fi
+            if [ "$_be" = "nc" ]; then run_with_timeout 8 _send_nc; else run_with_timeout 8 _send_bash; fi
             _hex="$(od -An -tx1 -N4 "$RUN_DIR/resp.bin" 2>/dev/null | tr -s ' \n' ' ' | sed 's/^ //;s/ $//')"
             log DEBUG "CONNACK roh: '${_hex}'"
             case "$_hex" in
@@ -251,7 +278,7 @@ mqtt_publish() {  # mqtt_publish <topic> <payload>   (retained)
                 *) LAST_CONNACK="none" ;;
             esac
             if [ "$LAST_CONNACK" = "0" ]; then return 0; fi
-            log WARN "MQTT-Publish fehlgeschlagen: $(connack_text "$LAST_CONNACK")"
+            log WARN "MQTT-Publish via $_be fehlgeschlagen: $(connack_text "$LAST_CONNACK")"
             return 1
             ;;
         *)
@@ -298,7 +325,7 @@ LAST_SOURCE="start"
 API_MISSING="0"
 LAST_PUBLISH="0"
 
-publish_status_sj() {
+publish_status_json() {
     _sj="{\"version\":\"$VERSION\",\"dustbin\":${STATE:-null},\"source\":\"$LAST_SOURCE\",\"lastChange\":$LAST_CHANGE,\"timestamp\":$(now),\"backend\":\"$BACKEND\",\"logPatterns\":$([ -n "$REMOVED_REGEX$INSERTED_REGEX" ] && echo true || echo false)}"
     mqtt_publish "$STATUS_TOPIC" "$_sj" || true
 }
@@ -317,7 +344,9 @@ publish_now() {
     if mqtt_publish "$DUSTBIN_TOPIC" "$STATE"; then
         LAST_PUBLISH="$(now)"
         publish_status_json
+        return 0
     fi
+    return 1
 }
 
 watch_logs() {
@@ -582,14 +611,29 @@ cmd_test_mqtt() {
     autodetect
     echo "Broker:   $MQTT_HOST:$MQTT_PORT"
     echo "User:     ${MQTT_USER:-<keiner>}"
-    echo "Backend:  $BACKEND"
     echo "Client:   $MQTT_CLIENT_ID"
     echo "Topic:    $BASE_TOPIC/DustbinHelper/test"
+    echo "Backends: $(available_backends)  (bevorzugt: $BACKEND)"
+    _ncb="$(find_nc)" && echo "nc:       $_ncb – $($_ncb -h </dev/null 2>&1 | head -n 1)"
     check_config || { echo "=> Konfiguration unvollständig"; return 1; }
-    if mqtt_publish "$BASE_TOPIC/DustbinHelper/test" "test $(date '+%Y-%m-%d %H:%M:%S')"; then
-        echo "=> OK – Nachricht gesendet (CONNACK $(connack_text "$LAST_CONNACK"))"
+    _any=1
+    for _tb in $(available_backends); do
+        echo; echo "--- Test mit Backend: $_tb"
+        if _mqtt_publish_via "$_tb" "$BASE_TOPIC/DustbinHelper/test" "test $_tb $(date '+%Y-%m-%d %H:%M:%S')"; then
+            echo "=> OK via $_tb"; _any=0
+        else
+            echo "=> FEHLER via $_tb: $(connack_text "$LAST_CONNACK")"
+            [ -s "$RUN_DIR/resp.bin" ] && { printf 'Antwort roh: '; od -An -tx1 -N16 "$RUN_DIR/resp.bin"; }
+        fi
+    done
+    echo
+    if [ "$_any" = "0" ]; then
+        echo "=> Mindestens ein Backend funktioniert. Bei 'auto' wird automatisch gewechselt;"
+        echo "   alternativ MQTT_BACKEND=\"<name>\" in der Config fest setzen."
     else
-        echo "=> FEHLER: $(connack_text "$LAST_CONNACK")"; return 1
+        echo "=> Kein Backend erfolgreich."
+        [ -z "$MQTT_USER" ] && echo "   Hinweis: MQTT_USER ist leer – nutzt Valetudo Zugangsdaten für den Broker?"
+        return 1
     fi
 }
 
