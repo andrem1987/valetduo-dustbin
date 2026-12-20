@@ -19,7 +19,7 @@
 #  Reines POSIX-sh (busybox ash, dash, bash), keine externen Pakete nötig.
 # =============================================================================
 
-VERSION="1.1.0"
+VERSION="1.1.1"
 
 SELF="$(readlink -f "$0" 2>/dev/null || echo "$0")"
 BASE_DIR="$(cd "$(dirname "$SELF")" && pwd)"
@@ -824,6 +824,103 @@ cmd_learn() {
     echo "Bitte jetzt 'dustbin.sh report' ausführen und mir die Datei schicken."
 }
 
+# ------------------------------------------------------------------- Probe --
+# Für Firmwares, die beim Staubbehälter nichts in Logdateien schreiben (z. B. S5):
+# beobachtet geöffnete Sounddateien, /sys-Schalter/GPIOs, Interrupts und Firmware-Konfig.
+
+probe_pids() {
+    for _pp in /proc/[0-9]*; do
+        _cmd="$(tr '\000' ' ' < "$_pp/cmdline" 2>/dev/null)"
+        case "$_cmd" in
+            *RoboController*|*AppProxy*|*player*|*rr_loader*|*rrlogd*|*WatchDoge*|*SysUpdate*) echo "${_pp#/proc/}" ;;
+        esac
+    done
+}
+
+probe_sample() {  # eine Zeile pro Merkmal
+    for _pid in $PROBE_PIDS; do
+        ls -l "/proc/$_pid/fd" 2>/dev/null | grep -iE '\.(wav|ogg|mp3|pcm)|sound|audio|/dev/snd' \
+            | sed "s#.*-> #fd[$_pid]=#"
+    done
+    for _sw in /sys/class/switch/*/state; do
+        [ -f "$_sw" ] && echo "$_sw=$(cat "$_sw" 2>/dev/null)"
+    done
+    for _g in /sys/class/gpio/gpio*/value; do
+        [ -f "$_g" ] && echo "$_g=$(cat "$_g" 2>/dev/null)"
+    done
+    for _f in /run/shm/StateChange /run/shm/PersistInfo; do
+        [ -f "$_f" ] && echo "$_f=$(md5sum "$_f" 2>/dev/null | cut -c1-12)"
+    done
+}
+
+probe_window() {  # probe_window <sekunden> <ausgabedatei>
+    _end=$(( $(now) + $1 ))
+    : > "$2"
+    while [ "$(now)" -lt "$_end" ]; do
+        probe_sample | while IFS= read -r _l; do echo "$(date +%H:%M:%S) $_l"; done >> "$2"
+        sleep 0.25 2>/dev/null || sleep 1
+    done
+}
+
+probe_report_phase() {  # neue Merkmale gegenüber Ruhe anzeigen
+    cut -d' ' -f2- "$_pd/ruhe.txt" | sort -u > "$_pd/ruhe_set.txt"
+    cut -d' ' -f2- "$1" | sort -u > "$1.set"
+    _new="$(grep -vxF -f "$_pd/ruhe_set.txt" "$1.set")"
+    if [ -n "$_new" ]; then
+        echo "$_new" | head -n 15 | sed 's/^/         * /'
+    else
+        echo "         keine Änderung bei Sounddateien/Schaltern/GPIOs erkannt"
+    fi
+    cat /proc/interrupts > "$1.irq_after" 2>/dev/null
+    awk 'NR==FNR { a[$1]=$2; next } ($1 in a) && $2 != a[$1] { d=$2-a[$1]; if (d>0 && d<20) print "         IRQ " $0 "  (+" d ")" }' \
+        "$1.irq_before" "$1.irq_after" 2>/dev/null | cut -c1-110 | head -n 8
+}
+
+cmd_probe() {
+    _pd="$RUN_DIR/probe-$(date +%Y%m%d-%H%M%S)"
+    mkdir -p "$_pd"
+    echo "=== Probe ($VERSION) – für Firmwares ohne Logzeile ==="
+    echo "Ergebnisse: $_pd"
+    PROBE_PIDS="$(probe_pids | tr '\n' ' ')"
+    echo "Beobachtete Prozesse: $PROBE_PIDS"
+    {
+        echo "## rrlog-Konfiguration"
+        for _c in /opt/rockrobo/rrlog/*.conf /opt/rockrobo/rrlog/*.cfg /mnt/data/rockrobo/rrlog/*.conf; do
+            [ -f "$_c" ] && { echo "--- $_c"; cat "$_c"; }
+        done
+        echo; echo "## Sounddateien mit bin/dust"
+        find /opt/rockrobo/resources /mnt/resources /mnt/data/rockrobo -maxdepth 4 2>/dev/null | grep -iE 'bin|dust' | grep -iE '\.(wav|ogg|mp3)$' | head -n 40
+        echo; echo "## /sys/class/switch"; ls -la /sys/class/switch 2>/dev/null
+        echo; echo "## /sys/class/gpio"; ls /sys/class/gpio 2>/dev/null
+        echo; echo "## Prozesse"; for _pid in $PROBE_PIDS; do echo "$_pid $(tr '\000' ' ' < /proc/$_pid/cmdline)"; done
+    } > "$_pd/firmware.txt" 2>&1
+    echo "      Firmware-Infos gesammelt ($(wc -l < "$_pd/firmware.txt" | tr -d ' ') Zeilen)"
+    echo
+
+    echo "[1/3] Ruhe-Messung 10 s: NICHTS am Roboter machen ..."
+    cat /proc/interrupts > "$_pd/ruhe.txt.irq_before" 2>/dev/null
+    probe_window 10 "$_pd/ruhe.txt"
+    echo "      fertig ($(wc -l < "$_pd/ruhe.txt" | tr -d ' ') Messwerte)"
+    echo
+
+    printf "[2/3] Enter drücken und DANN SOFORT den Behälter ENTNEHMEN (10 s Messung): "
+    read -r _x
+    cat /proc/interrupts > "$_pd/entnommen.txt.irq_before" 2>/dev/null
+    probe_window 10 "$_pd/entnommen.txt"
+    echo "      Neu gegenüber Ruhe:"
+    probe_report_phase "$_pd/entnommen.txt"
+    echo
+
+    printf "[3/3] Enter drücken und DANN SOFORT den Behälter EINSETZEN (10 s Messung): "
+    read -r _x
+    cat /proc/interrupts > "$_pd/eingesetzt.txt.irq_before" 2>/dev/null
+    probe_window 10 "$_pd/eingesetzt.txt"
+    echo "      Neu gegenüber Ruhe:"
+    probe_report_phase "$_pd/eingesetzt.txt"
+    echo
+    echo "=== Fertig – bitte 'dustbin.sh report' ausführen und mir schicken ==="
+}
+
 redact() {  # Passwörter/Token in Datei $1 schwärzen
     sed -E "s/([Pp][Aa][Ss][Ss][A-Za-z_]*|[Pp][Ss][Kk]|[Tt][Oo][Kk][Ee][Nn]|[Ss][Ee][Cc][Rr][Ee][Tt])([\"']?[[:space:]]*[:=][[:space:]]*[\"']?)[^\"' ,}]*/\1\2***/g" "$1" > "$1.r" 2>/dev/null \
         && mv -f "$1.r" "$1"
@@ -876,7 +973,7 @@ cmd_report() {
     { for _d in $learn_dirs; do echo "--- $_d"; ls -la "$_d" 2>/dev/null; done
       echo "--- LOG_FILES"; ls -la $LOG_FILES 2>/dev/null; } > "$_rd/dateien.txt"
     ( cmd_test_mqtt ) > "$_rd/mqtt_test.txt" 2>&1
-    for _l in "$RUN_DIR"/learn-*; do [ -d "$_l" ] && cp -r "$_l" "$_rd/"; done
+    for _l in "$RUN_DIR"/learn-* "$RUN_DIR"/probe-*; do [ -d "$_l" ] && cp -r "$_l" "$_rd/"; done
     find "$_rd" -type f | while read -r _f; do redact "$_f"; done
 
     _out="/tmp/dustbin-report-$(date +%Y%m%d-%H%M%S).tar.gz"
@@ -900,6 +997,7 @@ case "$1" in
     test-mqtt)  cmd_test_mqtt ;;
     publish)    cmd_publish "$2" ;;
     learn)      cmd_learn ;;
+    probe)      cmd_probe ;;
     report)     cmd_report ;;
     log)        tail -n 50 -f "$LOG_FILE" ;;
     version)    echo "$VERSION" ;;
@@ -914,6 +1012,7 @@ dustbin-helper $VERSION – Staubbehälter-Status für Valetudo per MQTT
   test-mqtt       Verbindung zum Broker testen
   publish X       true/false einmalig senden (openHAB testen)
   learn           Log-Muster für Entnehmen/Einsetzen ermitteln
+  probe           Alternative Signale suchen (Sounddateien, GPIOs) – falls learn nichts findet
   report          Debug-Archiv erstellen (zum Weitergeben)
   log             Log live verfolgen
 EOF

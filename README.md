@@ -77,6 +77,10 @@ Welche Ordner durchsucht werden, legt `LEARN_DIRS` in der Config fest. Jeder Sch
 
 Anschließend `dustbin.sh restart`. Bei unklarem Ergebnis: `report` erstellen und mir schicken.
 
+### S5 und andere ältere Firmwares
+
+Beim S5 (Firmware 2020112701) taucht beim Entnehmen und Einsetzen in keiner Logdatei eine eindeutige Zeile auf, nur der Start der Tonausgabe im Kernel-Log. `dustbin.sh probe` sucht deshalb nach anderen Signalen: welche Sounddatei die Firmware öffnet (`bin_out`/`bin_in`), Schalter unter `/sys/class/switch`, GPIOs und Interrupts. Außerdem sammelt es die rrlog-Konfiguration.
+
 ## Debugging
 
 | Befehl | Zweck |
